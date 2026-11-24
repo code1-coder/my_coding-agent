@@ -456,7 +456,34 @@ def test_cli_delivers_result_after_real_file_write(tmp_path, monkeypatch, mode):
     assert "Wrote" in str(summary_calls[0]["messages"])
     if mode == "limit":
         assert "轮次上限" in result.output
+        assert "[部分交付]" in result.stderr
     assert provider.closed
+
+
+@pytest.mark.parametrize(("mode", "exit_code"), [("default", 0), ("strict", 3), ("chat", 0), ("complete", 0)])
+def test_cli_reports_partial_delivery_at_iteration_limit(tmp_path, monkeypatch, mode, exit_code):
+    from test_runtime import ScriptedProvider, text_response, tool_response
+
+    complete = mode == "complete"
+    provider = ScriptedProvider([
+        tool_response("write_file", {"path": "first.txt", "content": "verified"}),
+        (tool_response("write_file", {"path": "second.txt", "content": "verified"}, "write-2") if complete
+         else tool_response("read_file", {"path": "first.txt"}, "read-1")),
+        text_response("已执行文件任务。"),
+    ])
+    monkeypatch.setattr(main, "load_config", lambda _: Config(workdir=str(tmp_path), max_iterations=3 if complete else 2))
+    monkeypatch.setattr(main, "_build_provider", lambda _: provider)
+    prompt = "写入并核对两份文件"
+    args = ["chat"] if mode == "chat" else ["run", *(["--strict-exit"] if mode != "default" else []), prompt]
+    result = CliRunner().invoke(main.cli, args, input=f"{prompt}\nexit\n")
+
+    assert result.exit_code == exit_code, result.exception
+    assert (tmp_path / "first.txt").is_file()
+    assert (tmp_path / "second.txt").is_file() is complete
+    assert ("[部分交付]" in result.stderr) is not complete
+    if not complete:
+        assert "轮次 2/2，工具批次 2，成功 2，失败 0，终止未确认 0" in result.stderr
+        assert result.stderr.count("接近本轮执行轮次上限") == 1
 
 
 @pytest.mark.parametrize("user_input", ["q\n", "exit\n", ""])

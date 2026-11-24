@@ -72,6 +72,64 @@ def test_web_delivers_result_after_real_file_write(configured_server, tmp_path, 
         assert server.sessions["delivery"][-1]["content"][0]["text"] == visible
 
 
+@pytest.mark.parametrize("summary", ["answer", "error", "tools", "timeout"])
+def test_web_delivers_partial_result_at_iteration_limit(configured_server, tmp_path, monkeypatch, summary):
+    cfg, _ = configured_server
+    cfg.max_iterations = 2
+    cfg.final_answer_timeout = 0.1
+    private_text = "private-file-body"
+    final = {
+        "answer": text_response("已写入并核对第一份文件，第二份待写入。"),
+        "error": ModelRequestError("摘要服务不可用"),
+        "tools": tool_response("write_file", {"path": "second.txt", "content": "unexpected"}),
+        "timeout": text_response(),
+    }[summary]
+
+    class Provider(ScriptedProvider):
+        async def create_message(self, messages, tools=None, system="", max_tokens=8000):
+            response = await super().create_message(messages, tools, system, max_tokens)
+            if tools == [] and summary == "timeout":
+                await asyncio.Event().wait()
+            return response
+
+    provider = Provider([
+        tool_response("write_file", {"path": "first.txt", "content": private_text}),
+        tool_response("read_file", {"path": "missing.txt" if summary == "error" else "first.txt"}, "check"),
+        final,
+    ])
+    monkeypatch.setattr(server, "_get_provider", lambda _: provider)
+    with TestClient(server.app) as client:
+        events = decode_events(client.post("/chat", json={"prompt": "写入并核对两份文件"}))
+
+    assert (tmp_path / "first.txt").read_text(encoding="utf-8") == private_text
+    assert not (tmp_path / "second.txt").exists()
+    assert sum(event["type"] == "iteration_budget_warning" for event in events) == 1
+    final_event = events[-1]
+    assert final_event["type"] == "done"
+    assert final_event["stop_reason"] == "max_iterations"
+    assert final_event["delivery_status"] == "partial"
+    assert final_event["final_answer_generated"] is (summary == "answer")
+    assert "部分交付" in final_event["text"]
+    if summary != "answer":
+        assert "write_file" in final_event["text"] and "未确认" in final_event["text"]
+    budget = final_event["budget"]
+    assert (budget["iterations_used"], budget["iteration_limit"], budget["tool_batches"]) == (2, 2, 2)
+    assert budget["tool_results"] == {
+        "succeeded": 1 if summary == "error" else 2,
+        "failed": 1 if summary == "error" else 0,
+        "termination_unconfirmed": 0,
+    }
+    assert budget["last_tool_batch"]["succeeded"] == (0 if summary == "error" else 1)
+    tool_events = [event for event in events if event["type"] == "tool_done"]
+    assert [ref["execution_id"] for ref in budget["evidence"]] == [event["execution_id"] for event in tool_events]
+    assert private_text not in json.dumps(budget)
+    requests = budget["model_requests"]
+    assert requests["counts"] == {"main": 2, "output_recovery": 0, "final_answer": 1, "maintenance": 1}
+    assert {req["phase"] for req in requests["recent"]} == {"main", "final_answer", "maintenance"}
+    assert len({req["request_id"] for req in requests["recent"]}) == 4
+    assert all(req["http_request_attempts"] is None for req in requests["recent"])
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Selector 事件循环不支持子进程")
 def test_web_reports_shell_startup_failure_with_windows_selector_loop(configured_server, monkeypatch):
     provider = ScriptedProvider([
@@ -631,6 +689,12 @@ async def test_web_stop_reports_real_process_tree_status(configured_server, tmp_
                     assert done_tools[1]["execution"]["exit_code"] == 0
                     assert events[-1]["type"] == "done"
                     assert events[-1]["text"] == "继续成功"
+                    budget = events[-1]["budget"]
+                    assert budget["tool_results"] == {
+                        "succeeded": 1, "failed": int(confirmed), "termination_unconfirmed": int(not confirmed),
+                    }
+                    target = next(ref for ref in budget["evidence"] if ref["execution_id"] == ended["execution_id"])
+                    assert target["outcome"] == ("failed" if confirmed else "termination_unconfirmed")
                 stored = next(block for message in server.sessions["owner"] for block in message["content"]
                               if isinstance(block, dict) and block.get("tool_use_id") == tool["tool_id"])
                 assert stored["tool_use_id"] == tool["tool_id"]

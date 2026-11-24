@@ -31,7 +31,7 @@ keep_recent: 3              # 保留完整内容的最新工具结果数量
 persist_threshold: 30000    # 工具输出持久化的字符阈值
 
 # 任务与协作。
-max_iterations: 50         # 每轮任务最多调用模型的次数
+max_iterations: 50         # 每轮任务的主循环迭代上限，一次迭代可包含一个工具批次
 team_idle_timeout: 60      # 队友空闲退出时间，单位为秒
 skills_dir: skills
 mcp_servers: []            # 仅加载代码中已注册的服务，如 [docs]

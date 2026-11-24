@@ -144,6 +144,8 @@ macOS / Linux 将解释器路径替换为 `.venv/bin/python`。激活虚拟环�
 
 CLI 在模型确认正文后分段输出，终端和文件重定向都不会保留作废的草稿。工具进度和审批提示仍实时显示；请求中断时会保留已收到且未撤回的部分正文。
 
+达到执行轮次上限时，CLI 和网页显示「部分交付」、停止原因、轮次用量和工具结果计数。未能生成收尾答复时，运行时列出最近的工具执行编号与状态，并标明剩余事项未确认。单次 CLI 可用 `coding-agent run --strict-exit "任务内容"`，让部分交付返回退出码 `3`。默认退出约定与既有脚本兼容。
+
 只想了解项目代码时，在交互式 CLI 输入 `/analyze 检查 runtime 在本项目中的作用`，使用 `coding-agent run --analysis "解释调用关系"`，或在网页勾选「静态分析」。此模式仅开放搜索、Python 提纲、分段读取和检查点登记，不执行项目代码、不编辑源码、不提取跨轮项目记忆。工作区外读取仍需审批。
 
 默认检查职责（`role`）、调用关系（`flow`）、入口与用法（`usage`）、生命周期与边界（`limits`）。模型不能更改必查维度。需要缩小范围时，请在入口显式选择：
@@ -257,7 +259,7 @@ context_limit: 50000        # 超过此估算令牌数后触发模型摘要
 max_messages: 50            # 长历史裁剪阈值
 keep_recent: 3             # 保留最近几条完整工具输出
 persist_threshold: 30000   # 超过此字符数的工具输出写入 .task_outputs/
-max_iterations: 50         # 每轮任务最多调用模型的次数
+max_iterations: 50         # 每轮任务的主循环迭代上限，一次迭代可包含一个工具批次
 skills_dir: skills         # 相对 workdir 的技能目录
 mcp_servers: []            # 启动时加载的已注册 MCP 服务，如 [docs]
 team_idle_timeout: 60      # 队友空闲多少秒后退出
@@ -315,6 +317,8 @@ deny_list:                 # bash 命令的硬阻止子串，可按需补充
 | `POST` | `/approvals/{approval_id}` | 提交 `session_id` 和布尔值 `approved`，处理工具审批 |
 | `WebSocket` | `/ws` | 工具调用通知和心跳 |
 | `GET` | `/docs` | 交互式 HTTP 接口文档 |
+
+对话 SSE 的 `done` 保留 `stop_reason`，并提供 `delivery_status` 与 `budget`。`partial` 表示本轮部分交付，`answered` 表示流程已给出答复。模型请求失败仍发送 `error`。预算中的工具计数区分成功、失败与终止未确认，最多附上 8 条执行引用。模型请求按主循环、输出恢复、收尾和维护计数，并附上最近 16 条逻辑请求的应用层尝试及 HTTP 观测。Provider 没有完整 HTTP 观测时，HTTP 计数为 `null`。
 
 ## 项目结构
 

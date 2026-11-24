@@ -187,7 +187,14 @@ def _print_event(event: LoopEvent, *, color: bool = True) -> None:
     elif event.type == "analysis_progress":
         summary = "\n".join(_terminal_text(line) for line in event.text.splitlines())
         click.echo(f"\n[分析检查点] 剩余读取批次：{event.data['remaining_batches']}\n{summary}")
-    elif event.type == "warning":
+    elif event.type == "done" and event.data.get("delivery_status") == "partial":
+        reason = _terminal_text(event.data["stop_reason"])
+        budget = event.data["budget"]
+        counts = budget["tool_results"]
+        click.echo(f"\n[部分交付] {reason} · 轮次 {budget['iterations_used']}/{budget['iteration_limit']}，"
+                   f"工具批次 {budget['tool_batches']}，成功 {counts['succeeded']}，失败 {counts['failed']}，"
+                   f"终止未确认 {counts['termination_unconfirmed']}", err=True)
+    elif event.type in ("warning", "iteration_budget_warning"):
         click.echo("\n" + event.text, err=True)
     elif event.type == "error":
         hint = ("本次失败，会话已保留；输入 /retry 可续接本次请求，已完成工具不会重放。"
@@ -197,11 +204,11 @@ def _print_event(event: LoopEvent, *, color: bool = True) -> None:
 
 
 async def _render_turn(operation: AsyncGenerator[LoopEvent, None], *, show_text: bool = True,
-                       color: bool = True, fail_on_error: bool = False) -> str:
+                       color: bool = True, fail_on_error: bool = False) -> LoopEvent | None:
     """正文确认后再写入 stdout；工具、审批和进度提示仍即时可见。"""
     pending: list[str] = []
     committed_chars = 0
-    final = ""
+    final = None
 
     def flush_text() -> None:
         nonlocal committed_chars
@@ -228,7 +235,7 @@ async def _render_turn(operation: AsyncGenerator[LoopEvent, None], *, show_text:
                     if event.type in ("tool_start", "memory_saved", "done", "error"):
                         flush_text()
                     if event.type == "done":
-                        final = event.text
+                        final = event
                     if event.type == "error" and fail_on_error:
                         raise click.ClickException(event.text)
                     _print_event(event, color=color)
@@ -240,7 +247,7 @@ async def _render_turn(operation: AsyncGenerator[LoopEvent, None], *, show_text:
 
 async def _run_agent_loop(prompt: str, cfg: Config, *, stream: bool = True, color: bool = True,
                           analysis: bool = False, analysis_dimensions: tuple[str, ...] | None = None,
-                          shell_output: bool = False) -> str:
+                          shell_output: bool = False) -> LoopEvent | None:
     """单次任务也经过完整运行流程，并在退出前释放队友和客户端。"""
     runtime, _ = _create_runtime(cfg)
     async with runtime:
@@ -330,8 +337,9 @@ async def _chat_session(cfg: Config, *, shell_output: bool = False) -> None:
 @click.option("--analysis", is_flag=True, help="只做静态源码分析，不执行项目代码或修改文件。")
 @click.option("--analysis-dimension", "dimensions", type=click.Choice(ANALYSIS_DIMENSION_IDS), multiple=True,
               help="指定必查维度，可重复使用；省略时检查全部维度。")
+@click.option("--strict-exit", is_flag=True, help="部分交付时返回退出码 3。")
 @click.pass_context
-def run(ctx, prompt, analysis, dimensions):
+def run(ctx, prompt, analysis, dimensions, strict_exit):
     """执行单次提示词任务后退出。"""
     try:
         scope = resolve_analysis_dimensions(analysis, dimensions or None)
@@ -342,8 +350,10 @@ def run(ctx, prompt, analysis, dimensions):
                                            analysis_dimensions=scope, shell_output=ctx.obj["shell_output"]))
     except REQUEST_ERRORS as exc:
         raise click.ClickException(f"模型请求失败：{exc}") from exc
-    if not final.endswith("\n"):
+    if final is None or not final.text.endswith("\n"):
         click.echo()
+    if strict_exit and final is not None and final.data.get("delivery_status") == "partial":
+        ctx.exit(3)
 
 
 if __name__ == "__main__":

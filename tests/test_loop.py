@@ -233,14 +233,20 @@ async def test_max_iterations():
             stop_reason="tool_use",
         ),
     ] * 100)  # 提供足够多的预设响应
-    loop = AgentLoop(provider=provider, tools=[EchoTool()], max_iterations=3)
+    loop = AgentLoop(provider=provider, tools=[EchoTool()], max_iterations=20)
     messages: list[dict] = [{"role": "user", "content": "loop forever"}]
 
     events = await _collect_events(loop, messages)
     assert events[-1].type == "done"
-    assert provider.call_count == 4
-    assert sum(event.type == "tool_done" for event in events) == 3
+    assert provider.call_count == 21
+    results = [event for event in events if event.type == "tool_done"]
+    assert len(results) == 20
     assert events[-1].data["stop_reason"] == "max_iterations"
+    budget = events[-1].data["budget"]
+    assert budget["tool_results"]["succeeded"] == 20
+    assert [ref["execution_id"] for ref in budget["evidence"]] == [event.data["execution_id"] for event in results[-8:]]
+    assert budget["model_requests"]["counts"]["main"] == 20
+    assert len(budget["model_requests"]["recent"]) == 16
     assert "轮次上限" in events[-1].text
     assert "不能确认" in events[-1].text
 
@@ -284,7 +290,7 @@ async def test_final_summary_fallback_is_bounded_and_does_not_execute_tools(outc
                 assert tools == []
                 if outcome == "error":
                     self.call_count += 1
-                    raise RuntimeError("summary unavailable")
+                    raise ModelRequestError("summary unavailable")
             return await super().create_message(messages, tools, system, max_tokens)
 
     final = ProviderResponse(content=[], stop_reason="end_turn")

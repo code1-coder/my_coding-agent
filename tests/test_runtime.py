@@ -1490,6 +1490,11 @@ async def test_runtime_recovers_output_limit_without_replaying_tools(tmp_path):
         events = await collect(runtime)
         assert any(e.type == "text_reset" for e in events)
         assert events[-1].text == "完整回答"
+        budget = events[-1].data["budget"]
+        assert budget["iterations_used"] == 2
+        assert [request["phase"] for request in budget["model_requests"]["recent"]] == [
+            "main", "output_recovery", "maintenance",
+        ]
         agent_calls = [c for c in provider.calls if c["tools"] is not None]
         assert agent_calls[1]["max_tokens"] == 64000
         assert "截断" not in str(runtime.messages)
@@ -1752,6 +1757,14 @@ async def test_connection_retry_discards_partial_tool_call_and_executes_once(tmp
         assert "incomplete" not in str(runtime.messages)
         assert provider.attempts == 3
         assert (tmp_path / "result.txt").read_text() == "complete"
+        budget = events[-1].data["budget"]
+        assert budget["iterations_used"] == 2
+        retried = [request for request in budget["model_requests"]["recent"] if request["application_retries"]]
+        assert len(retried) == 1
+        assert retried[0]["phase"] == "main" and retried[0]["application_attempts"] == 2
+        assert retried[0]["request_id"] == next(
+            event.data["logical_request_id"] for event in events if event.data.get("phase") == "requesting"
+        )
 
 
 @pytest.mark.asyncio

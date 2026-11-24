@@ -54,6 +54,7 @@ from coding_agent.providers.base import (
     IncompleteStreamError, ModelIdleTimeout, ModelRequestError, RecoverableModelRequestError, StreamEvent,
 )
 from coding_agent.providers.activity import RequestActivity, _current_request_activity
+from coding_agent.turn_budget import RequestPhase, ToolCounts, TurnBudget, maintenance_budget
 
 logger = logging.getLogger(__name__)
 _MAX_NO_PROGRESS_READ_ROUNDS = 3
@@ -305,6 +306,7 @@ class TurnProgress:
     no_progress_read_rounds: int = 0
     uncertain_tools: bool = False
     analysis: AnalysisProgress | None = None
+    budget: TurnBudget = field(default_factory=TurnBudget)
 
 
 class AgentLoop:
@@ -365,12 +367,15 @@ class AgentLoop:
 
     async def run(
         self, messages: list[dict[str, Any]], *, stream: bool = True, resume: TurnProgress | None = None,
-        analysis: AnalysisProgress | None = None,
+        analysis: AnalysisProgress | None = None, budget: TurnBudget | None = None,
     ) -> AsyncIterator[LoopEvent]:
         """执行本轮循环，并在取消或中断时修复尚未配对的工具结果。"""
         try:
-            async with aclosing(self._run_impl(messages, stream=stream, resume=resume, analysis=analysis)) as events:
+            async with aclosing(self._run_impl(messages, stream=stream, resume=resume,
+                                               analysis=analysis, budget=budget)) as events:
                 async for event in events:
+                    if event.type == "done":
+                        event.data["budget"] = self.progress.budget.snapshot(self.max_iterations)
                     yield event
         finally:
             if messages and messages[-1].get("role") == "assistant":
@@ -389,6 +394,7 @@ class AgentLoop:
         stream: bool = True,
         resume: TurnProgress | None = None,
         analysis: AnalysisProgress | None = None,
+        budget: TurnBudget | None = None,
     ) -> AsyncIterator[LoopEvent]:
         """执行智能体循环。
 
@@ -405,8 +411,9 @@ class AgentLoop:
         max_iterations 后也会产出 done，以防模型持续调用工具。
         """
         self.progress = progress = resume or TurnProgress(
-            RecoveryState(current_model=self.provider.model_id), analysis=analysis,
+            RecoveryState(current_model=self.provider.model_id), analysis=analysis, budget=budget or TurnBudget(),
         )
+        budget = progress.budget
         analysis = progress.analysis
         if analysis is not None:
             analysis.register(self.registry)
@@ -421,9 +428,17 @@ class AgentLoop:
         tool_outcomes = progress.tool_outcomes
         for iteration in range(progress.iteration, self.max_iterations):
             progress.iteration = iteration
+            remaining = self.max_iterations - iteration
+            if remaining <= max(1, self.max_iterations // 5) and not budget.warning_sent:
+                budget.warning_sent = True
+                yield LoopEvent(type="iteration_budget_warning", text=(
+                    f"接近本轮执行轮次上限，已用 {iteration}/{self.max_iterations} 轮，剩余 {remaining} 轮。"
+                ), data={"iterations_used": iteration, "iteration_limit": self.max_iterations,
+                         "iterations_remaining": remaining})
+            budget.iterations_used = iteration + 1
             if self.compaction is not None and resume is None:
                 async with aclosing(self.wait_events(
-                    self.compaction.run(messages), "整理工具输出和压缩上下文",
+                    self.compaction.run(messages), "整理工具输出和压缩上下文", budget=budget,
                 )) as events:
                     async for event in events:
                         yield event
@@ -456,6 +471,7 @@ class AgentLoop:
                 messages.append({"role": "assistant", "content": [{"type": "text", "text": history_text}]})
                 yield LoopEvent(type="error", text=delivery, data={
                     "failed": True, "failure_type": type(exc).__name__,
+                    "delivery_status": "failed", "budget": budget.snapshot(self.max_iterations),
                     "partial_output": bool(text), **self.request_details,
                     "error_category": getattr(exc, "category", "request"),
                     "http_status": getattr(exc, "status", getattr(exc, "status_code", None)),
@@ -465,6 +481,7 @@ class AgentLoop:
             if response is None:
                 raise RuntimeError("模型未返回完整响应")
             self.resuming_request = False
+            budget.output_recovery_pending = False
 
             if analysis is not None:
                 if response.stop_reason == "max_tokens":
@@ -472,6 +489,7 @@ class AgentLoop:
                     if (iteration + 1 < self.max_iterations and self.recovery is not None
                             and self.recovery.handle_max_tokens(
                                 self.recovery_state, messages, response, allow_continuation=False)):
+                        budget.output_recovery_pending = True
                         continue
                     reason = "max_tokens"
                 elif response.stop_reason != "tool_use" or not response.tool_use_blocks:
@@ -489,6 +507,7 @@ class AgentLoop:
                     self.recovery_state, messages, response,
                 )
                 if continuing:
+                    budget.output_recovery_pending = True
                     if not escalated:
                         text = prefix
                         yield LoopEvent(type="text_reset", text=prefix)
@@ -505,7 +524,8 @@ class AgentLoop:
                         yield event
                     return
                 await self.emit(EventType.STOP, stop_reason=response.stop_reason, response=response)
-                yield LoopEvent(type="done", text=text, data={"stop_reason": response.stop_reason})
+                yield LoopEvent(type="done", text=text, data={"stop_reason": response.stop_reason,
+                                                               "delivery_status": "answered"})
                 return
 
             blocks = response.tool_use_blocks
@@ -518,6 +538,8 @@ class AgentLoop:
                     analysis.batches += 1
                 revision = analysis.revision
             round_results: dict[str, tuple[LoopEvent, str | None]] = {}
+            budget.tool_batches += 1
+            budget.last_tool_batch = ToolCounts()
             async with aclosing(self._tool_events(
                 messages, blocks, execution_ids, round_results, rejected=rejected,
             )) as events:
@@ -528,6 +550,11 @@ class AgentLoop:
                             "cleanup", "supervision",
                         ):
                             progress.uncertain_tools = True
+                            result_status = "termination_unconfirmed"
+                        else:
+                            result_status = "failed" if event.data.get("is_error") else "succeeded"
+                        name = event.tool_name if event.tool_name in self.registry else "未注册工具"
+                        budget.record_tool(name[:80], event.data["execution_id"], result_status)
                         arguments = event.data.get("input")
                         target = arguments.get("path", "") if isinstance(arguments, dict) else ""
                         target = target if isinstance(target, str) else ""
@@ -743,6 +770,7 @@ class AgentLoop:
         messages.append({"role": "assistant", "content": [{"type": "text", "text": text}]})
         yield LoopEvent(type="text_delta", text=text)
         yield LoopEvent(type="done", text=text, data={"stop_reason": reason,
+                                                        "delivery_status": "answered" if complete else "partial",
                                                         "analysis_status": "complete" if complete else "partial"})
 
     def _request_failure_delivery(self, exc: Exception, tool_outcomes: dict[tuple[str, str, bool], int],
@@ -785,7 +813,7 @@ class AgentLoop:
                 yield event
             return
         notices = {
-            "max_iterations": "已达到本轮执行轮次上限，已停止继续调用工具；任务是否完成仍需依据执行结果确认。",
+            "max_iterations": "部分交付：已达到本轮执行轮次上限，已停止继续调用工具。整项任务的完成情况仍需核对。",
             "no_progress": "连续只读调用未产生新证据，已停止重复读取并根据已有结果整理结论。",
             "max_tokens": "模型输出达到长度上限，回答可能不完整。",
             "tool_use": "模型请求使用工具，但未提供有效工具调用。",
@@ -830,18 +858,27 @@ class AgentLoop:
                                 answer = response.text.strip()
                         elif event.type == "warning":
                             yield event
-            except Exception:
-                logger.exception("补充最终答复失败")
+            except Exception as exc:
+                if not is_model_request_failure(exc) and not isinstance(exc, PermissionError):
+                    raise
+                logger.warning("补充最终答复失败（%s）", type(exc).__name__)
             generated = bool(answer)
         if not answer:
             answer = "未能自动生成本轮结果说明，不能确认任务已完整交付。请核对本轮工具执行记录与工作区改动。"
+            if reason == "max_iterations":
+                budget = self.progress.budget
+                labels = {"succeeded": "成功", "failed": "失败", "termination_unconfirmed": "终止未确认"}
+                evidence = [f"- {ref['tool_name']}：{labels[ref['outcome']]}（{ref['execution_id']}）"
+                            for ref in budget.evidence]
+                answer = "\n".join([budget.tool_summary() + "。", *evidence, answer, "剩余事项未确认。"])
         delivery = "\n\n".join(part for part in (notice, answer) if part)
         messages.append({"role": "assistant", "content": [{"type": "text", "text": delivery}]})
         rendered = ("\n\n" if text else "") + delivery
         yield LoopEvent(type="text_delta", text=rendered)
         await self.emit(EventType.STOP, stop_reason=reason)
         yield LoopEvent(type="done", text=text + rendered,
-                        data={"stop_reason": reason, "final_answer_generated": generated})
+                        data={"stop_reason": reason, "delivery_status": "partial",
+                              "final_answer_generated": generated})
 
     async def emit(self, event_type: EventType, **data: Any) -> Any:
         """用同一会话上下文分发事件，使内置 Hook 和自定义 Hook 实际生效。"""
@@ -849,9 +886,14 @@ class AgentLoop:
             event_type, data={"agent": self.agent_name, **data}, context=self.event_context,
         ))
 
-    async def wait_events(self, operation, phase: str) -> AsyncIterator[LoopEvent]:
+    async def wait_events(self, operation, phase: str, *, budget: TurnBudget | None = None) -> AsyncIterator[LoopEvent]:
         """等待异步阶段时定期报告状态，关闭生成器时回收操作。"""
-        task = asyncio.create_task(operation)
+        # 在创建子任务时传递计量上下文，生成器暂停时调用方不会继承它。
+        token = maintenance_budget.set(budget)
+        try:
+            task = asyncio.create_task(operation)
+        finally:
+            maintenance_budget.reset(token)
         try:
             while not task.done():
                 completed, _ = await asyncio.wait({task}, timeout=self.progress_interval)
@@ -982,10 +1024,15 @@ class AgentLoop:
         request_started_at = loop.time()
         request_attempts = 0
         request_activity = RequestActivity()
+        turn_budget = self.progress.budget
+        phase: RequestPhase = "final_answer" if final_only else (
+            "output_recovery" if turn_budget.output_recovery_pending else "main"
+        )
+        request_id = uuid.uuid4().hex
         deadline = request_started_at + self.model_timeout
         retry_until = None
         self.request_details = {"attempt": 0, "max_attempts": 1 if final_only else self.model_max_attempts,
-                                "turn_id": self.progress.turn_id}
+                                "turn_id": self.progress.turn_id, "logical_request_id": request_id}
 
         def retry_wait(category: str, status: int | None, delay: float) -> None:
             nonlocal retry_until
@@ -1133,6 +1180,8 @@ class AgentLoop:
 
         async def request():
             overall = asyncio.timeout_at(deadline)
+            # 恢复管理器可能在同一模型请求内触发独立的上下文摘要。
+            token = maintenance_budget.set(turn_budget)
             try:
                 try:
                     async with overall:
@@ -1155,6 +1204,7 @@ class AgentLoop:
                     raise ModelRequestError("模型上下文超出限制，无法在剩余尝试内恢复。")
                 queue.put_nowait(StreamEvent(type="done", response=response))
             finally:
+                maintenance_budget.reset(token)
                 queue.put_nowait(sentinel)
 
         task = asyncio.create_task(request())
@@ -1257,6 +1307,7 @@ class AgentLoop:
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+            turn_budget.record_request(request_id, phase, request_attempts, request_activity)
 
     # ── 内部辅助方法 ────────────────────────────────────
 

@@ -542,6 +542,12 @@ function handleEvent(data) {
     updateTool(data, true);
   } else if (data.type === 'analysis_progress') {
     appendMessage('system', `分析检查点 · 剩余 ${data.remaining_batches} 个读取批次\n${data.text}`);
+  } else if (data.type === 'iteration_budget_warning') {
+    appendMessage('system', data.text);
+  } else if (data.type === 'done' && data.delivery_status === 'partial' && data.budget) {
+    const { iterations_used: used, iteration_limit: limit, tool_batches: batches, tool_results: counts } = data.budget;
+    appendMessage('system', `部分交付 · ${data.stop_reason}\n轮次 ${used}/${limit}，工具批次 ${batches}，` +
+      `成功 ${counts.succeeded}，失败 ${counts.failed}，终止未确认 ${counts.termination_unconfirmed}`);
   } else if (data.type === 'memory_saved') {
     appendMessage('system', '已将 ' + data.count + ' 条信息保存到项目记忆。', 'success');
   } else if (data.type === 'warning' || data.type === 'error') {
