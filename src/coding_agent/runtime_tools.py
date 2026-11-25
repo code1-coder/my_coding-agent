@@ -107,8 +107,8 @@ def register_runtime_tools(runtime: AgentRuntime, registry: ToolRegistry, *, age
         )
 
         async def run_turn(messages, system, max_turns):
-            return await runtime.run_child(messages, system, agent_name=name,
-                                           registry=child_registry, max_iterations=max_turns)
+            return await runtime._run_child_result(messages, system, agent_name=name,
+                                                   registry=child_registry, max_iterations=max_turns)
 
         return runtime.team.spawn_async(name, lambda: lifecycle.run_async(prompt, run_turn=run_turn))
 

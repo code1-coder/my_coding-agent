@@ -43,6 +43,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Awaitable
 
+from coding_agent.agents.outcome import ChildTurnResult
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -168,10 +170,12 @@ class AgentLifecycle:
 
     # ── WORK 阶段 ─────────────────────────────────────────────
 
-    async def run_async(self, initial_prompt: str, *, run_turn: Callable[..., Awaitable[str]]) -> str:
+    async def run_async(self, initial_prompt: str, *,
+                        run_turn: Callable[..., Awaitable[str | ChildTurnResult]]) -> str:
         """在应用所属事件循环运行生命周期，共用带 Hook 和权限检查的运行器。"""
         self._messages = [{"role": "user", "content": initial_prompt}]
         self._state = LifecycleState.WORK
+        result: str | ChildTurnResult | None = None
         try:
             while self._state != LifecycleState.SHUTDOWN:
                 inbox = self.bus.read_inbox(self.name)
@@ -182,7 +186,10 @@ class AgentLifecycle:
                     self._state = LifecycleState.WORK
                 if self._state == LifecycleState.WORK:
                     # 身份放在系统提示词中，压缩消息后也不会丢失。
-                    await run_turn(self._messages, self._build_system(), self._max_work_turns)
+                    result = await run_turn(self._messages, self._build_system(), self._max_work_turns)
+                    if isinstance(result, ChildTurnResult) and result.status == "failed":
+                        # 当前工作未确认，退出前回传失败，避免继续认领新任务。
+                        break
                     self._state = LifecycleState.IDLE
                     deadline = time.monotonic() + self._idle_timeout
                 elif self._task_board is not None:
@@ -202,8 +209,15 @@ class AgentLifecycle:
                     await asyncio.sleep(min(self._poll_interval, max(0, deadline - time.monotonic())))
         finally:
             self._state = LifecycleState.SHUTDOWN
-            summary = self._extract_summary()
-            self.bus.send(self.name, "lead", summary, msg_type="result")
+        # 取消和异常只做清理，异常由团队注册表统一报告。
+        if isinstance(result, ChildTurnResult):
+            self.bus.send(self.name, "lead", result.text,
+                          msg_type="error" if result.status == "failed" else "result",
+                          metadata={"delivery_status": result.status})
+            return result.text
+        # 兼容外部传入的文本运行器，它们原先从历史提取最终摘要。
+        summary = self._extract_summary()
+        self.bus.send(self.name, "lead", summary, msg_type="result")
         return summary
 
     def _run_work_phase(self) -> None:

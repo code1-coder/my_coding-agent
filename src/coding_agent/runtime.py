@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 
+from coding_agent.agents.outcome import ChildTurnResult
 from coding_agent.agents.subagent import AgentPool, SubagentSpec
 from coding_agent.agents.tasks import TaskBoard
 from coding_agent.agents.team import FileMailbox, TeamRegistry
@@ -433,18 +434,26 @@ class AgentRuntime:
 
     async def run_child(self, messages: list[dict[str, Any]], system: str, *, agent_name: str,
                         registry: ToolRegistry, max_iterations: int) -> str:
-        """子智能体使用隔离历史，复用上下文处理、权限、Hook 和恢复流程。"""
+        """运行隔离的子轮次，向已有调用方交付文本。"""
+        result = await self._run_child_result(messages, system, agent_name=agent_name,
+                                              registry=registry, max_iterations=max_iterations)
+        return result.text
+
+    async def _run_child_result(self, messages: list[dict[str, Any]], system: str, *, agent_name: str,
+                                registry: ToolRegistry, max_iterations: int) -> ChildTurnResult:
+        """从统一执行链的终态取得交付状态和文本，保留部分交付信息。"""
         async with self.workspace_lock:
             relevant = await self.memory.select_and_load(messages)
         loop = self.make_loop(registry, system=self.system_prompt(registry, relevant, system),
                               agent_name=agent_name, max_iterations=max_iterations)
-        final = ""
-        async for event in loop.run(messages, stream=False):
-            if event.type == "done":
-                final = event.text
-            elif event.type == "error":
-                final = "子任务模型请求失败，结果未确认：\n" + event.text
-        return final
+        async with aclosing(loop.run(messages, stream=False)) as events:
+            async for event in events:
+                if event.type == "done":
+                    status = "partial" if event.data["delivery_status"] == "partial" else "answered"
+                    return ChildTurnResult(status, event.text)
+                if event.type == "error":
+                    return ChildTurnResult("failed", "子任务模型请求失败，结果未确认：\n" + event.text)
+        raise RuntimeError("子轮次结束时缺少交付事件")
 
     async def _run_subagent(self, description: str, spec: SubagentSpec, max_turns: int) -> str:
         async with self._subagent_slots:

@@ -1542,9 +1542,50 @@ async def test_team_lifecycle_consumes_mail_claims_tasks_and_shuts_down(tmp_path
         assert "队友工作完成" in result
         inbox = runtime.team.check_inbox("lead")
         assert inbox[0]["type"] == "result"
+        assert inbox[0]["metadata"]["delivery_status"] == "answered"
+        assert inbox[0]["content"] == result
         assert not runtime.team.active_names
         assert any("worker" in c["system"] for c in provider.calls)
         assert runtime.tasks.get(queued.id).owner == "worker"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("responses", "message_type", "delivery_status", "expected_text"),
+    [
+        (
+            [tool_response("write_file", {"path": "result.txt", "content": "已写入"}),
+             ModelRequestError("模型服务暂不可用")],
+            "error", "failed", ("模型服务暂不可用", "write_file", "执行成功"),
+        ),
+        (
+            [text_response("", reason="tool_use"), text_response("已确认配置，尚未完成验证")],
+            "result", "partial", ("已确认配置，尚未完成验证", "未提供有效工具调用"),
+        ),
+    ],
+)
+async def test_teammate_delivers_turn_outcome_to_lead(
+    tmp_path, responses, message_type, delivery_status, expected_text,
+):
+    provider = ScriptedProvider(responses)
+    cfg = Config(workdir=str(tmp_path), team_idle_timeout=0.02)
+    async with AgentRuntime(cfg, provider=provider) as runtime:
+        queued = runtime.tasks.create("后续独立任务") if delivery_status == "failed" else None
+        spawned = await runtime.registry.dispatch("spawn_teammate", {
+            "name": "worker", "role": "tester", "prompt": "验证任务结果",
+        })
+        assert not spawned.error
+        waited = await asyncio.wait_for(runtime.registry.dispatch("wait_teammate", {"name": "worker"}), 2)
+        inbox = runtime.team.check_inbox("lead")
+        if queued is not None:
+            assert runtime.tasks.get(queued.id).status == "pending"
+
+    assert len(inbox) == 1
+    assert inbox[0]["from"] == "worker"
+    assert inbox[0]["type"] == message_type
+    assert inbox[0]["metadata"]["delivery_status"] == delivery_status
+    assert waited.content == inbox[0]["content"]
+    assert all(part in waited.content for part in expected_text)
 
 
 @pytest.mark.asyncio
@@ -1558,6 +1599,7 @@ async def test_runtime_close_cancels_background_lifecycle(tmp_path):
     await runtime.aclose()
     assert not runtime.team.active_names
     assert provider.closed
+    assert runtime.team.check_inbox("lead") == []
 
 
 @pytest.mark.asyncio
