@@ -44,6 +44,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Awaitable
 
+from coding_agent.context.recovery import is_model_request_failure
+
 try:
     import yaml as _yaml
 except ImportError:
@@ -237,7 +239,7 @@ class MemoryStore:
         1. 构建所有已存储记忆的目录（name + description）。
         2. 从 *messages* 中提取最近的用户文本（≤ 2000 字符）。
         3. 请求 LLM 选择相关索引 → 返回 JSON 数组。
-        4. LLM 失败时回退到 name+description 的关键词匹配。
+        4. 模型选中空数组时不注入记忆；没有有效选择时回退到关键词匹配。
         5. 读取选中的文件并返回拼接后的内容。
         """
         files = self.list_files()
@@ -269,18 +271,22 @@ class MemoryStore:
 
             try:
                 resp = await self.summarize(prompt)
-                match = re.search(r"\[.*?\]", resp.strip(), re.DOTALL)
-                if match:
-                    indices = json.loads(match.group())
-                    for idx in indices:
-                        if isinstance(idx, int) and 0 <= idx < len(files):
-                            selected.append(files[idx]["filename"])
-                            if len(selected) >= self.select_max_items:
-                                break
-            except Exception:
+            except Exception as exc:
+                # 沿用模型不可用或维护调用被 Hook 拒绝时的本地回退。
+                if not isinstance(exc, PermissionError) and not is_model_request_failure(exc):
+                    raise
                 logger.debug("LLM 记忆选择失败，回退到关键词匹配")
+            else:
+                indices = _parse_selection(resp)
+                if indices == []:
+                    return ""
+                for idx in indices or ():
+                    if isinstance(idx, int) and 0 <= idx < len(files):
+                        selected.append(files[idx]["filename"])
+                        if len(selected) >= self.select_max_items:
+                            break
 
-        # ── 回退 / 补充：关键词匹配 ────────────────────────────
+        # ── 回退：关键词匹配 ─────────────────────────────────
         if not selected:
             keywords = [
                 w.lower() for w in recent.split()
@@ -450,6 +456,25 @@ class MemoryStore:
 # ---------------------------------------------------------------------------
 #  文本辅助函数
 # ---------------------------------------------------------------------------
+
+def _parse_selection(response: str) -> list[Any] | None:
+    """提取模型的选择数组，无法解析时返回 None，与合法空数组区分。"""
+    text = response.strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL | re.IGNORECASE)
+    if fenced:
+        text = fenced.group(1)
+    match = re.search(r"\[.*?\]", text, re.DOTALL)
+    if match is None:
+        return None
+    try:
+        indices = json.loads(match.group())
+    except json.JSONDecodeError:
+        return None
+    # 兼容带说明的非空选择，但不能把无效响应中的 [] 误认成明确空选择。
+    if indices == [] and match.group() != text:
+        return None
+    return indices
+
 
 def _extract_recent_user_text(
     messages: list[dict[str, Any]], max_chars: int = 2000

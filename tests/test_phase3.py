@@ -520,15 +520,53 @@ class TestMemoryStore:
         assert "user-pref" in content or "tabs" in content
 
     @pytest.mark.asyncio
-    async def test_select_with_llm(self, tmp_path):
-        summarize = AsyncMock(return_value="[0]")
-        store = MemoryStore(workdir=tmp_path, summarize=summarize)
+    @pytest.mark.parametrize("response", ["[]", "```json\n[ ]\n```"])
+    async def test_select_empty_result_skips_keyword_fallback(self, store, response):
+        store.summarize = AsyncMock(return_value=response)
+        msgs = [{"role": "user", "content": "tabs"}]
+
+        assert await store.select_and_load(msgs) == ""
+
+    @pytest.mark.asyncio
+    async def test_select_with_llm_preserves_order_and_limit(self, tmp_path):
+        store = MemoryStore(workdir=tmp_path, summarize=AsyncMock(return_value="[2, 1, 0]"),
+                            select_max_items=2)
         store.write_file("tabs", "user", "Tabs preference", "Use tabs.")
+        store.write_file("indent", "project", "Indent rules", "Indent for nested blocks.")
         store.write_file("spaces", "user", "Spaces preference", "Use spaces.")
 
-        msgs = [{"role": "user", "content": "I like tabs"}]
+        msgs = [{"role": "user", "content": "indent"}]
         content = await store.select_and_load(msgs)
         assert "relevant_memories" in content
+        assert "Use tabs." in content and "Use spaces." in content
+        assert content.index("Use tabs.") < content.index("Use spaces.")
+        assert "Indent for nested blocks." not in content
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("response", ["[invalid]", "[99]", "选择失败，请重试（示例：[]）"])
+    async def test_select_unusable_model_result_falls_back(self, store, response):
+        store.summarize = AsyncMock(return_value=response)
+        msgs = [{"role": "user", "content": "tabs"}]
+
+        content = await store.select_and_load(msgs)
+        assert "Use tabs for indentation." in content
+        assert "The project uses Python 3.11+." not in content
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [TimeoutError, PermissionError])
+    async def test_select_unavailable_model_falls_back(self, store, error):
+        store.summarize = AsyncMock(side_effect=error)
+        msgs = [{"role": "user", "content": "tabs"}]
+
+        assert "Use tabs for indentation." in await store.select_and_load(msgs)
+
+    @pytest.mark.asyncio
+    async def test_select_cancellation_propagates(self, store):
+        store.summarize = AsyncMock(side_effect=asyncio.CancelledError)
+        msgs = [{"role": "user", "content": "tabs"}]
+
+        with pytest.raises(asyncio.CancelledError):
+            await store.select_and_load(msgs)
 
     @pytest.mark.asyncio
     async def test_extract_writes_new_files(self, tmp_path):
