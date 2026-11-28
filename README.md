@@ -324,9 +324,9 @@ deny_list:                 # bash 命令的硬阻止子串，可按需补充
 
 | 路径 | 说明 |
 |------|------|
-| `src/coding_agent/loop.py` | 智能体主循环与工具并发执行 |
-| `src/coding_agent/runtime.py` | CLI 与网页共用的模块组装、会话状态和资源生命周期 |
-| `src/coding_agent/runtime_tools.py` | 技能、任务、子智能体、团队和 MCP 的工具适配 |
+| `src/coding_agent/execution/` | 共享执行层：`runtime.py` 管会话和资源，`loop.py` 编排单轮，`runtime_tools.py` 注册运行时工具，`turn_budget.py` 记录预算，`_stream_text.py` 校正流式正文 |
+| `src/coding_agent/loop.py`、`src/coding_agent/runtime.py` | 旧公共导入的兼容入口 |
+| `src/coding_agent/config.py` | 配置加载和验证 |
 | `src/coding_agent/providers/` | 模型服务接口适配 |
 | `src/coding_agent/tools/` | 内置工具、注册表和 MCP 集成 |
 | `src/coding_agent/security/` | 权限检查 |
@@ -345,6 +345,8 @@ deny_list:                 # bash 命令的硬阻止子串，可按需补充
 | `.github/workflows/tests.yml` | GitHub Actions 自动测试 |
 | `docs/github-upload.md` | 首次上传 GitHub 的步骤与提交范围 |
 | `pyproject.toml`、`requirements.txt` | 项目元数据与依赖声明 |
+
+本地开发可用根 `AGENTS.md` 记录全仓约束，用各 Python 包内的 `AGENTS.md` 记录包结构和特有约束。两类文件都由 `.gitignore` 忽略，随本地工作区保存；共享结构以本节为准。
 
 运行过程中，任务、记忆和团队消息等数据由相应模块保存到工作目录下的 `.tasks/`、`.memory/` 和 `.team/`；上下文压缩还可能生成 `.transcripts/` 和 `.task_outputs/`。
 
