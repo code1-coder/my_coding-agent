@@ -39,6 +39,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable
 
+from coding_agent._stream_text import StreamText
 from coding_agent.providers.base import LLMProvider, ProviderResponse
 from coding_agent.tools.base import Tool, ToolCancelledError, ToolResult, tool_result
 from coding_agent.tools.builtin import _current_shell_output
@@ -1051,11 +1052,8 @@ class AgentLoop:
 
         async def attempt():
             nonlocal request_attempts, retry_until, response_submitted
-            sent_text = False
-            delivered_text = ""
-            # 正文出现前的纯空白可能只是传输占位，正常完成后再与完整响应核对。
-            pending_whitespace = ""
-            has_visible_text = False
+            stream_text = StreamText()
+            nonstream_submitted = False
             retry_until = None
             provider = (self.provider_for_model(self.recovery_state.current_model)
                         if self.provider_for_model else self.provider)
@@ -1113,45 +1111,27 @@ class AgentLoop:
                                     continue
                                 if analysis is not None:
                                     continue  # 未经过检查点校验的草稿不算已向用户提交。
-                                delta = event.text or ""
-                                if not delta:
-                                    continue
-                                if not has_visible_text and not delta.strip():
-                                    pending_whitespace += delta
-                                    continue
-                                output = pending_whitespace + delta
-                                pending_whitespace = ""
-                                has_visible_text = True
-                                delivered_text += output
-                                sent_text = sent_text or bool(output)
-                                response_submitted = sent_text
-                                queue.put_nowait(StreamEvent(type="text_delta", text=output))
+                                output = stream_text.push(event.text or "")
+                                if output is not None:
+                                    response_submitted = True
+                                    queue.put_nowait(StreamEvent(type="text_delta", text=output))
                     else:
                         response = await provider.create_message(**kwargs)
                         if response.text and analysis is None:
-                            sent_text = response_submitted = True
+                            nonstream_submitted = response_submitted = True
                             queue.put_nowait(StreamEvent(type="text_delta", text=response.text))
                 if response is None:
                     raise IncompleteStreamError("模型响应流未正常结束")
                 if stream and analysis is None:
-                    # 最终响应是完整文本的权威值，只补前缀差额，分歧则走 reset。
-                    final_text = response.text or ""
-                    if not has_visible_text:
-                        if final_text.strip():
-                            queue.put_nowait(StreamEvent(type="text_delta", text=final_text))
-                            delivered_text = final_text
-                            sent_text = True
+                    update = stream_text.reconcile(response.text or "")
+                    if update is not None:
+                        action, output = update
+                        if action == "append":
                             response_submitted = True
-                    elif final_text.startswith(delivered_text):
-                        suffix = final_text[len(delivered_text):]
-                        if suffix:
-                            queue.put_nowait(StreamEvent(type="text_delta", text=suffix))
-                            delivered_text += suffix
-                    else:
-                        queue.put_nowait(LoopEvent(
-                            type="text_reset", text=final_text if final_text.strip() else "",
-                            data={"reason": "response_reconciliation"},
-                        ))
+                            queue.put_nowait(StreamEvent(type="text_delta", text=output))
+                        else:
+                            queue.put_nowait(LoopEvent(type="text_reset", text=output,
+                                                       data={"reason": "response_reconciliation"}))
                 await self.emit(EventType.POST_LLM_CALL, response=response,
                                 usage=response.usage, purpose="agent")
                 return response
@@ -1162,6 +1142,7 @@ class AgentLoop:
                 ) if idle_timeout.expired() and isinstance(exc, TimeoutError) else exc
                 category, status = retry_category(error)
                 await self.emit(EventType.ERROR, error=type(error).__name__, purpose="agent")
+                sent_text = stream_text.has_submitted_text or nonstream_submitted
                 if sent_text and category is not None:
                     raise RecoverableModelRequestError(
                         f"{RETRY_LABELS[category]}，已显示部分内容，未自动重放。",

@@ -1688,10 +1688,18 @@ async def test_child_runtime_returns_model_failure_instead_of_empty_success(tmp_
 
 
 @pytest.mark.asyncio
-async def test_stream_failure_after_text_is_not_replayed(tmp_path):
+@pytest.mark.parametrize("retryable", [False, True])
+async def test_stream_failure_after_text_is_not_replayed(tmp_path, monkeypatch, retryable):
+    monkeypatch.setattr("coding_agent.context.recovery._retry_delay", lambda _: 0)
+
     class InterruptedProvider(ScriptedProvider):
+        attempts = 0
+
         async def stream_message(self, *args, **kwargs):
+            self.attempts += 1
             yield StreamEvent(type="text_delta", text="已输出")
+            if retryable:
+                raise openai.APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
             raise ModelRequestError("模型响应连接中断")
 
     provider = InterruptedProvider()
@@ -1700,7 +1708,33 @@ async def test_stream_failure_after_text_is_not_replayed(tmp_path):
         assert [event.type for event in events] == ["text_delta", "error"]
         assert events[0].text == "已输出"
         assert "已显示部分内容，未自动重放" in events[-1].text
-        assert not any(event.type == "done" for event in events)
+        assert provider.attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_stream_retries_after_whitespace_without_leaking_it(tmp_path, monkeypatch):
+    monkeypatch.setattr("coding_agent.context.recovery._retry_delay", lambda _: 0)
+
+    class InterruptedProvider(ScriptedProvider):
+        attempts = 0
+
+        async def stream_message(self, *args, **kwargs):
+            self.attempts += 1
+            if self.attempts == 1:
+                yield StreamEvent(type="text_delta", text=" \n")
+                raise openai.APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
+            yield StreamEvent(type="text_delta", text="\t")
+            yield StreamEvent(type="text_delta", text="重试完成")
+            yield StreamEvent(type="done", response=text_response("\t重试完成！"))
+
+    provider = InterruptedProvider()
+    async with AgentRuntime(Config(workdir=str(tmp_path)), provider=provider) as runtime:
+        events = await collect(runtime, "测试")
+
+    assert provider.attempts == 2
+    assert [(event.type, event.text) for event in events if event.type != "warning"] == [
+        ("text_delta", "\t重试完成"), ("text_delta", "！"), ("done", "\t重试完成！"),
+    ]
 
 
 @pytest.mark.asyncio
