@@ -18,6 +18,20 @@ from coding_agent.providers.base import LLMProvider, ModelRequestError, Provider
 from coding_agent.runtime import AgentRuntime, RetryUnavailable
 
 
+def test_execution_package_preserves_public_imports():
+    from coding_agent import AgentLoop as RootLoop, AgentRuntime as RootRuntime, LoopEvent as RootEvent
+    from coding_agent.execution import AgentLoop, AgentRuntime as ExecutionRuntime, LoopEvent
+    from coding_agent.execution.runtime import RetryUnavailable as ExecutionRetryUnavailable, build_provider
+    from coding_agent.loop import AgentLoop as LegacyLoop, LoopEvent as LegacyEvent
+    from coding_agent.runtime import build_provider as legacy_build_provider
+
+    assert RootRuntime is AgentRuntime is ExecutionRuntime
+    assert RootLoop is LegacyLoop is AgentLoop
+    assert RootEvent is LegacyEvent is LoopEvent
+    assert RetryUnavailable is ExecutionRetryUnavailable
+    assert legacy_build_provider is build_provider
+
+
 def model_http_error(status, headers=None, message=None):
     response = httpx.Response(status, headers=headers,
                               request=httpx.Request("POST", "https://example.invalid"))

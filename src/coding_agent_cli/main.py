@@ -15,9 +15,10 @@ import httpx
 import openai
 
 from coding_agent.config import Config, load_config
-from coding_agent.loop import ANALYSIS_DIMENSION_IDS, LoopEvent, resolve_analysis_dimensions
+from coding_agent.execution import AgentRuntime, LoopEvent
+from coding_agent.execution.loop import ANALYSIS_DIMENSION_IDS, resolve_analysis_dimensions
 from coding_agent.providers.base import LLMProvider, ModelRequestError
-from coding_agent.runtime import AgentRuntime, RetryUnavailable, build_provider
+from coding_agent.execution.runtime import RetryUnavailable, build_provider
 from coding_agent.security.permission import create_terminal_pipeline
 from coding_agent.tools.patch import parse_patch
 

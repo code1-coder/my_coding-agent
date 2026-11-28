@@ -19,9 +19,10 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from coding_agent.agents.tasks import TaskBoard
 from coding_agent.config import load_config
 from coding_agent.hooks.bus import EventType
-from coding_agent.loop import ShellExecutions, resolve_analysis_dimensions
+from coding_agent.execution import AgentRuntime
+from coding_agent.execution.loop import ShellExecutions, resolve_analysis_dimensions
 from coding_agent.memory import MemoryStore
-from coding_agent.runtime import AgentRuntime, RetryUnavailable, build_provider
+from coding_agent.execution.runtime import RetryUnavailable, build_provider
 
 logger = logging.getLogger(__name__)
 

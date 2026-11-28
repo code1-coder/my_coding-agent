@@ -10,8 +10,9 @@ from coding_agent.agents.lifecycle import AgentLifecycle
 from coding_agent.tools import build_builtin_tools
 
 if TYPE_CHECKING:
-    from coding_agent.runtime import AgentRuntime
     from coding_agent.tools.registry import ToolRegistry
+
+    from .runtime import AgentRuntime
 
 
 def register_runtime_tools(runtime: AgentRuntime, registry: ToolRegistry, *, agent_name: str,
