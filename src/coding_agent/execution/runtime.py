@@ -33,8 +33,9 @@ from coding_agent.tools import build_builtin_tools
 from coding_agent.tools.mcp import assemble_tool_pool, connect_mcp
 from coding_agent.tools.registry import ToolRegistry
 
+from .events import LoopEvent
 from .loop import (
-    ANALYSIS_READ_TOOLS, AgentLoop, AnalysisProgress, LoopEvent, ShellExecutions, TurnProgress,
+    ANALYSIS_READ_TOOLS, AgentLoop, AnalysisProgress, ShellExecutions, TurnProgress,
     resolve_analysis_dimensions,
 )
 from .turn_budget import TurnBudget, maintenance_budget

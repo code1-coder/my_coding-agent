@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+from contextlib import aclosing
 from copy import deepcopy
 from unittest.mock import AsyncMock
 
@@ -21,13 +22,15 @@ from coding_agent.runtime import AgentRuntime, RetryUnavailable
 def test_execution_package_preserves_public_imports():
     from coding_agent import AgentLoop as RootLoop, AgentRuntime as RootRuntime, LoopEvent as RootEvent
     from coding_agent.execution import AgentLoop, AgentRuntime as ExecutionRuntime, LoopEvent
+    from coding_agent.execution.events import LoopEvent as SharedEvent
+    from coding_agent.execution.loop import LoopEvent as ExecutionLoopEvent
     from coding_agent.execution.runtime import RetryUnavailable as ExecutionRetryUnavailable, build_provider
     from coding_agent.loop import AgentLoop as LegacyLoop, LoopEvent as LegacyEvent
     from coding_agent.runtime import build_provider as legacy_build_provider
 
     assert RootRuntime is AgentRuntime is ExecutionRuntime
     assert RootLoop is LegacyLoop is AgentLoop
-    assert RootEvent is LegacyEvent is LoopEvent
+    assert RootEvent is LegacyEvent is LoopEvent is SharedEvent is ExecutionLoopEvent
     assert RetryUnavailable is ExecutionRetryUnavailable
     assert legacy_build_provider is build_provider
 
@@ -1381,6 +1384,75 @@ async def test_runtime_reports_context_limit_if_provider_rejects_preserved_reque
     calls = [call["messages"] for call in provider.calls if call["tools"] is not None]
     assert len(calls) == 2
     assert all(sum(message.get("content") == prompt for message in messages) == 1 for messages in calls)
+
+
+@pytest.mark.asyncio
+async def test_model_hooks_wrap_each_retry_attempt(tmp_path, monkeypatch):
+    monkeypatch.setattr("coding_agent.context.recovery._retry_delay", lambda _: 0)
+    observed = []
+
+    def respond(messages, tools, system):
+        observed.append("provider")
+        if observed.count("provider") == 1:
+            return model_http_error(429)
+        return text_response("完成")
+
+    async def record(event):
+        if event.data.get("purpose") == "agent":
+            observed.append(event.type)
+
+    bus = EventBus()
+    for event_type in (EventType.PRE_LLM_CALL, EventType.ERROR, EventType.POST_LLM_CALL):
+        bus.subscribe(event_type, record)
+    async with AgentRuntime(Config(workdir=str(tmp_path)), provider=ScriptedProvider(handler=respond),
+                            event_bus=bus) as runtime:
+        events = await collect(runtime)
+
+    assert observed == [EventType.PRE_LLM_CALL, "provider", EventType.ERROR,
+                        EventType.PRE_LLM_CALL, "provider", EventType.POST_LLM_CALL]
+    done = events[-1]
+    assert (done.type, done.text) == ("done", "完成")
+    requests = done.data["budget"]["model_requests"]
+    assert requests["counts"]["main"] == 1
+    main = next(request for request in requests["recent"] if request["phase"] == "main")
+    assert main["application_attempts"] == 2
+    assert main["application_retries"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_cancelling_model_request_releases_turn_and_stops_provider(tmp_path, stream):
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    class WaitingProvider(ScriptedProvider):
+        async def create_message(self, messages, tools=None, **kwargs):
+            if tools is not None and not started.is_set():
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.set()
+            return await super().create_message(messages, tools=tools, **kwargs)
+
+    async def consume(runtime):
+        async with aclosing(runtime.run_turn("取消此轮", stream=stream)) as events:
+            return [event async for event in events]
+
+    provider = WaitingProvider([text_response("下一轮完成")])
+    async with AgentRuntime(Config(workdir=str(tmp_path)), provider=provider) as runtime:
+        task = asyncio.create_task(consume(runtime))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+        assert stopped.is_set()
+        assert not runtime.turn_lock.locked()
+        events = await collect(runtime, "开始下一轮", stream=stream)
+
+    assert (events[-1].type, events[-1].text) == ("done", "下一轮完成")
 
 
 @pytest.mark.asyncio

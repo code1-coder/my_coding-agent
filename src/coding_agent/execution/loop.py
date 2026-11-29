@@ -37,6 +37,7 @@ import uuid
 from collections.abc import Iterable
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, AsyncIterator, Callable
 
 from coding_agent.providers.base import LLMProvider, ProviderResponse
@@ -45,17 +46,14 @@ from coding_agent.tools.builtin import _current_shell_output
 from coding_agent.tools.registry import ToolRegistry
 from coding_agent.hooks.bus import Event, EventBus, EventType
 from coding_agent.security.permission import PermissionPipeline, Verdict
-from coding_agent.context.compaction import CompactionPipeline, INTERNAL_CONTEXT_KEY
+from coding_agent.context.compaction import CompactionPipeline
 from coding_agent.context.recovery import (
-    DEFAULT_MODEL_ATTEMPTS, RETRY_LABELS, RecoveryManager, RecoveryState, RetryBudget,
-    is_model_request_failure, retry_after_deadline, retry_category,
+    DEFAULT_MODEL_ATTEMPTS, RecoveryManager, RecoveryState, is_model_request_failure,
 )
-from coding_agent.providers.base import (
-    IncompleteStreamError, ModelIdleTimeout, ModelRequestError, RecoverableModelRequestError, StreamEvent,
-)
-from coding_agent.providers.activity import RequestActivity, _current_request_activity
+from coding_agent.providers.base import ModelRequestError, RecoverableModelRequestError, StreamEvent
 
-from ._stream_text import StreamText
+from .events import LoopEvent
+from .model_request import ModelRequest
 from .turn_budget import RequestPhase, ToolCounts, TurnBudget, maintenance_budget
 
 logger = logging.getLogger(__name__)
@@ -88,30 +86,6 @@ def resolve_analysis_dimensions(analysis: bool, dimensions: object = None) -> tu
             or len(set(dimensions)) != len(dimensions)):
         raise ValueError("请选择至少一个不重复的分析维度：" + "、".join(ANALYSIS_DIMENSION_IDS) + "。")
     return tuple(dimensions)
-
-
-# ═══════════════════════════════════════════════════════════════
-#  循环事件（比 provider 的 StreamEvent 更丰富）
-# ═══════════════════════════════════════════════════════════════
-
-class LoopEvent:
-    """:meth:`AgentLoop.run` 发出的事件。"""
-
-    def __init__(
-        self,
-        type: str,
-        text: str = "",
-        tool_name: str = "",
-        tool_id: str = "",
-        tool_output: str = "",
-        data: dict[str, Any] | None = None,
-    ) -> None:
-        self.type = type
-        self.text = text
-        self.tool_name = tool_name
-        self.tool_id = tool_id
-        self.tool_output = tool_output
-        self.data = data or {}
 
 
 @dataclass
@@ -1018,278 +992,30 @@ class AgentLoop:
                                tool_result(block["id"], error="本轮请求已中断，工具结果不可用。"))
             messages.append({"role": "user", "content": results})
 
-    async def _model_events(self, messages: list[dict[str, Any]], stream: bool, *, final_only: bool = False):
-        """在恢复管理器中执行模型请求，同时通过队列实时转发文本增量。"""
-        queue: asyncio.Queue = asyncio.Queue()
-        sentinel = object()
-        loop = asyncio.get_running_loop()
-        request_started_at = loop.time()
-        request_attempts = 0
-        request_activity = RequestActivity()
-        turn_budget = self.progress.budget
+    async def _model_events(
+        self, messages: list[dict[str, Any]], stream: bool, *, final_only: bool = False,
+    ) -> AsyncIterator[LoopEvent | StreamEvent]:
+        budget = self.progress.budget
         phase: RequestPhase = "final_answer" if final_only else (
-            "output_recovery" if turn_budget.output_recovery_pending else "main"
+            "output_recovery" if budget.output_recovery_pending else "main"
         )
-        request_id = uuid.uuid4().hex
-        deadline = request_started_at + self.model_timeout
-        retry_until = None
-        self.request_details = {"attempt": 0, "max_attempts": 1 if final_only else self.model_max_attempts,
-                                "turn_id": self.progress.turn_id, "logical_request_id": request_id}
-
-        def retry_wait(category: str, status: int | None, delay: float) -> None:
-            nonlocal retry_until
-            now = loop.time()
-            retry_until = now + delay
-            label = f"HTTP {status}" if status else RETRY_LABELS[category]
-            queue.put_nowait(LoopEvent(type="warning", text=(
-                f"{label}；将在 {delay:.1f} 秒后尝试第 {request_attempts + 1}/{budget.maximum} 次，"
-                f"总预算剩余 {max(0., deadline - now):.1f} 秒，可取消。"
-            ), data={**self.request_details, "phase": "retry_wait", "next_attempt": request_attempts + 1,
-                     "delay_seconds": delay, "remaining_total_seconds": max(0., deadline - now),
-                     "error_category": category, "http_status": status, "retryable": True}))
-
-        budget = RetryBudget(self.request_details["max_attempts"], deadline, on_wait=retry_wait)
-        response_submitted = False
-
-        async def attempt():
-            nonlocal request_attempts, retry_until, response_submitted
-            stream_text = StreamText()
-            nonstream_submitted = False
-            retry_until = None
-            provider = (self.provider_for_model(self.recovery_state.current_model)
-                        if self.provider_for_model else self.provider)
-            request_activity.begin_provider_attempt(
-                http_observed=bool(getattr(provider, "http_activity_supported", False)),
-            )
-            activity_token = _current_request_activity.set(request_activity)
-            idle_timeout = asyncio.timeout(None)
-            try:
-                blocked = await self.emit(EventType.PRE_LLM_CALL, messages=messages,
-                                          purpose="agent", model=provider.model_id,
-                                          analysis=self.progress.analysis is not None)
-                if blocked is not None:
-                    raise PermissionError(f"模型调用被 Hook 阻止：{blocked}")
-                # 历史消息来源和工具结果指纹都是运行时元数据，不属于 Provider 协议。
-                provider_messages = [dict(message) for message in messages]
-                for message in provider_messages:
-                    message.pop(INTERNAL_CONTEXT_KEY, None)
-                    content = message.get("content")
-                    if isinstance(content, list):
-                        message["content"] = [
-                            {key: value for key, value in block.items() if key != "metadata"}
-                            if isinstance(block, dict) and block.get("type") == "tool_result" else block
-                            for block in content
-                        ]
-                analysis = self.progress.analysis
-                if analysis is not None:
-                    self._attach_analysis_view(provider_messages, analysis)
-                kwargs = dict(messages=provider_messages, tools=[] if final_only else self.registry.list_tools(),
-                              system=self.system_prompt, max_tokens=(
-                                  self.recovery.current_max_tokens(self.recovery_state)
-                                  if self.recovery else self.max_tokens))
-                response = None
-                async with idle_timeout:
-                    request_activity.monitor_idle_timeout(
-                        idle_timeout, self.model_idle_timeout,
-                        wait_for_http_request=bool(getattr(provider, "http_activity_supported", False)),
-                    )
-                    request_activity.mark_request_started()
-                    request_attempts += 1
-                    self.request_details.update(attempt=request_attempts, request_id=uuid.uuid4().hex)
-                    if request_attempts > 1 or self.resuming_request:
-                        queue.put_nowait(LoopEvent(type="warning", text=(
-                            f"已开始第 {request_attempts}/{budget.maximum} 次模型调用，尚未确认响应。"
-                        ), data={**self.request_details, "phase": "requesting"}))
-                    if stream:
-                        async with aclosing(provider.stream_message(**kwargs)) as events:
-                            async for event in events:
-                                if event.type == "done":
-                                    response = event.response
-                                    continue
-                                request_activity.mark_model_event(event.type)
-                                if event.type != "text_delta":
-                                    queue.put_nowait(event)
-                                    continue
-                                if analysis is not None:
-                                    continue  # 未经过检查点校验的草稿不算已向用户提交。
-                                output = stream_text.push(event.text or "")
-                                if output is not None:
-                                    response_submitted = True
-                                    queue.put_nowait(StreamEvent(type="text_delta", text=output))
-                    else:
-                        response = await provider.create_message(**kwargs)
-                        if response.text and analysis is None:
-                            nonstream_submitted = response_submitted = True
-                            queue.put_nowait(StreamEvent(type="text_delta", text=response.text))
-                if response is None:
-                    raise IncompleteStreamError("模型响应流未正常结束")
-                if stream and analysis is None:
-                    update = stream_text.reconcile(response.text or "")
-                    if update is not None:
-                        action, output = update
-                        if action == "append":
-                            response_submitted = True
-                            queue.put_nowait(StreamEvent(type="text_delta", text=output))
-                        else:
-                            queue.put_nowait(LoopEvent(type="text_reset", text=output,
-                                                       data={"reason": "response_reconciliation"}))
-                await self.emit(EventType.POST_LLM_CALL, response=response,
-                                usage=response.usage, purpose="agent")
-                return response
-            except Exception as exc:
-                error = ModelIdleTimeout(
-                    f"模型请求空闲超时：连续 {self.model_idle_timeout:g} 秒没有可观测活动，"
-                    "单次尝试已停止。"
-                ) if idle_timeout.expired() and isinstance(exc, TimeoutError) else exc
-                category, status = retry_category(error)
-                await self.emit(EventType.ERROR, error=type(error).__name__, purpose="agent")
-                sent_text = stream_text.has_submitted_text or nonstream_submitted
-                if sent_text and category is not None:
-                    raise RecoverableModelRequestError(
-                        f"{RETRY_LABELS[category]}，已显示部分内容，未自动重放。",
-                        category=category, status=status, retry_at=retry_after_deadline(error, loop.time()),
-                    ) from error
-                if sent_text and is_model_request_failure(error):
-                    status = getattr(error, "status_code", None)
-                    reason = f"模型服务返回 HTTP {status}" if isinstance(status, int) else "模型请求失败"
-                    raise ModelRequestError(f"{reason}，已显示部分内容，未自动重放。") from error
-                if error is not exc:
-                    raise error from exc
-                raise
-            finally:
-                request_activity.stop_idle_timeout_monitoring()
-                _current_request_activity.reset(activity_token)
-
-        async def request():
-            overall = asyncio.timeout_at(deadline)
-            # 恢复管理器可能在同一模型请求内触发独立的上下文摘要。
-            token = maintenance_budget.set(turn_budget)
-            try:
-                try:
-                    async with overall:
-                        if self.recovery is not None and not final_only:
-                            response = await self.recovery.call(
-                                attempt, self.recovery_state, messages, max_tokens=self.max_tokens,
-                                budget=budget,
-                            )
-                        else:
-                            response = await attempt()
-                except TimeoutError as exc:
-                    if not overall.expired():
-                        raise
-                    raise RecoverableModelRequestError(
-                        f"模型请求超过总时限 {self.model_timeout:g} 秒（含重试与恢复），已停止等待。"
-                        + ("部分正文已显示，未自动重放。" if response_submitted else ""),
-                        category="total_timeout",
-                    ) from exc
-                if response is None:
-                    raise ModelRequestError("模型上下文超出限制，无法在剩余尝试内恢复。")
-                queue.put_nowait(StreamEvent(type="done", response=response))
-            finally:
-                maintenance_budget.reset(token)
-                queue.put_nowait(sentinel)
-
-        task = asyncio.create_task(request())
-        try:
-            while True:
-                try:
-                    event = await asyncio.wait_for(queue.get(), timeout=self.progress_interval)
-                except TimeoutError:
-                    now = loop.time()
-                    if retry_until is not None:
-                        yield LoopEvent(type="warning", text=(
-                            f"正在等待重试，预计还需 {max(0., retry_until - now):.1f} 秒，可取消。"
-                        ), data={**self.request_details, "phase": "retry_wait",
-                                 "remaining_total_seconds": max(0., deadline - now),
-                                 "retry_wait_remaining_seconds": max(0., retry_until - now)})
-                        continue
-                    if (request_activity.last_activity_type in {
-                            "text_delta", "tool_use_start", "tool_input",
-                    } and request_activity.last_activity_at is not None
-                            and now - request_activity.last_activity_at < self.progress_interval):
-                        continue
-                    elapsed = now - request_started_at
-                    if request_activity.last_activity_type is None:
-                        activity_text = (
-                            "尚未收到可观测的模型流或 HTTP 活动，服务端状态未知"
-                            if stream else "当前为非流式请求，调用完成前没有可观测的中间事件"
-                        )
-                        idle_seconds = None
-                        activity_type = None
-                    else:
-                        activity_type = request_activity.last_activity_type
-                        idle_seconds = now - request_activity.last_activity_at
-                        activity_label = {
-                            "text_delta": "文本增量",
-                            "tool_use_start": "工具调用声明",
-                            "tool_input": "工具参数增量",
-                            "http_request_started": f"HTTP 请求已发出，尚未收到响应（距发送 {idle_seconds:.1f} 秒）",
-                            "http_response": (
-                                f"已收到 HTTP {request_activity.last_http_status} 响应，"
-                                f"尚未收到响应数据（距响应 {idle_seconds:.1f} 秒）"
-                            ),
-                            "http_response_data": "HTTP 响应数据",
-                            "http_error": f"HTTP 请求发生连接错误（距错误 {idle_seconds:.1f} 秒）",
-                            "request_started": "模型请求处理中，尚无可观测的模型响应",
-                        }.get(activity_type, "模型流事件")
-                        if activity_type in {
-                                "http_request_started", "http_response", "http_error", "request_started",
-                        }:
-                            activity_text = activity_label
-                        else:
-                            activity_text = f"最近收到{activity_label}，{idle_seconds:.1f}秒前"
-                    retry_count = max(0, request_attempts - 1)
-                    http_retry_count = request_activity.http_retry_count
-                    remaining_total = max(0.0, self.model_timeout - elapsed)
-                    retry_summary = (
-                        f"HTTP 请求{request_activity.http_request_attempts}次（SDK HTTP 重试"
-                        f"{http_retry_count}次）"
-                        if request_activity.http_observation_supported
-                        else "HTTP 网络计数不可用（当前 Provider 未接入 HTTP 观测）"
-                    )
-                    yield LoopEvent(
-                        type="warning",
-                        text=(f"模型请求已等待{elapsed:.1f}秒；{activity_text}；应用层共调用"
-                              f"{request_attempts}次（额外恢复尝试{retry_count}次），{retry_summary}；"
-                              f"连接上限 {self.model_connect_timeout:.1f} 秒、空闲上限 "
-                              f"{self.model_idle_timeout:.1f} 秒；总预算 {self.model_timeout:.1f} 秒，"
-                              f"剩余 {remaining_total:.1f} 秒，可取消当前请求。"),
-                        data={
-                            "phase": "model",
-                            **self.request_details,
-                            "agent": self.agent_name,
-                            "request_elapsed_seconds": elapsed,
-                            "connect_timeout_seconds": self.model_connect_timeout,
-                            "idle_timeout_seconds": self.model_idle_timeout,
-                            "total_timeout_seconds": self.model_timeout,
-                            "remaining_total_seconds": remaining_total,
-                            "last_protocol_event": (
-                                activity_type if request_activity.last_activity_source == "model" else None
-                            ),
-                            "last_activity_type": activity_type,
-                            "last_activity_source": request_activity.last_activity_source,
-                            "seconds_since_protocol_event": (
-                                idle_seconds if request_activity.last_activity_source == "model" else None
-                            ),
-                            "request_attempts": request_attempts,
-                            "application_retry_count": retry_count,
-                            "http_request_attempts": request_activity.http_request_attempts,
-                            "http_retry_count": http_retry_count,
-                            "http_observation_supported": request_activity.http_observation_supported,
-                            "last_http_status": request_activity.last_http_status,
-                        },
-                    )
-                    continue
-                if event is sentinel:
-                    break
-                if event.type in ("text_delta", "text_reset", "done", "warning"):
-                    yield event
-            await task
-        finally:
-            if not task.done():
-                task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            turn_budget.record_request(request_id, phase, request_attempts, request_activity)
+        analysis = self.progress.analysis
+        request = ModelRequest(
+            messages, stream=stream, phase=phase, turn_id=self.progress.turn_id, turn_budget=budget,
+            recovery=self.recovery, recovery_state=self.recovery_state,
+            select_provider=self.provider_for_model or (lambda _: self.provider),
+            list_tools=self.registry.list_tools, emit=self.emit,
+            include_analysis_view=partial(self._attach_analysis_view, analysis=analysis) if analysis is not None else None,
+            system_prompt=self.system_prompt, max_tokens=self.max_tokens,
+            max_attempts=1 if final_only else self.model_max_attempts, resuming_request=self.resuming_request,
+            model_timeout=self.model_timeout, model_connect_timeout=self.model_connect_timeout,
+            model_idle_timeout=self.model_idle_timeout, progress_interval=self.progress_interval,
+            agent_name=self.agent_name,
+        )
+        self.request_details = request.details
+        async with aclosing(request.events()) as events:
+            async for event in events:
+                yield event
 
     # ── 内部辅助方法 ────────────────────────────────────
 
