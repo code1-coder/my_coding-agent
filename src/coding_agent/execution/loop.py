@@ -32,7 +32,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import os
 import uuid
 from collections.abc import Iterable
 from contextlib import aclosing
@@ -52,6 +51,14 @@ from coding_agent.context.recovery import (
 )
 from coding_agent.providers.base import ModelRequestError, RecoverableModelRequestError, StreamEvent
 
+from .analysis import (
+    ANALYSIS_DIMENSION_IDS as ANALYSIS_DIMENSION_IDS,
+    ANALYSIS_MAX_RESULT_CHARS,
+    ANALYSIS_READ_TOOLS,
+    AnalysisEvidence as AnalysisEvidence,
+    AnalysisProgress,
+    resolve_analysis_dimensions as resolve_analysis_dimensions,
+)
 from .events import LoopEvent
 from .model_request import ModelRequest
 from .turn_budget import RequestPhase, ToolCounts, TurnBudget, maintenance_budget
@@ -59,33 +66,8 @@ from .turn_budget import RequestPhase, ToolCounts, TurnBudget, maintenance_budge
 logger = logging.getLogger(__name__)
 _MAX_NO_PROGRESS_READ_ROUNDS = 3
 _MAX_REPEATED_TOOL_FAILURES = 3
-ANALYSIS_READ_TOOLS = frozenset({"read_file", "search_code", "code_outline"})
-_ANALYSIS_CHECKPOINT = "analysis_checkpoint"
-_ANALYSIS_DIMENSIONS = {"role": "职责", "flow": "调用关系", "usage": "入口与用法", "limits": "生命周期与边界"}
-ANALYSIS_DIMENSION_IDS = tuple(_ANALYSIS_DIMENSIONS)
-_ANALYSIS_BATCHES = 8
-_ANALYSIS_BATCH_SIZE = 4
-_ANALYSIS_NO_PROGRESS = 2
-_ANALYSIS_MAX_RESULT_CHARS = 30_000
 _ToolCallKey = tuple[str, str]
 _ToolErrorKey = tuple[str, int | None] | str
-
-
-def _analysis_display(value: str, limit: int) -> str:
-    return "".join(char if char.isprintable() else " " for char in value[:limit]).strip()
-
-
-def resolve_analysis_dimensions(analysis: bool, dimensions: object = None) -> tuple[str, ...] | None:
-    """只校验用户入口提供的结构化范围，不从对话或工具调用推断范围。"""
-    if dimensions is None:
-        return ANALYSIS_DIMENSION_IDS if analysis else None
-    if not analysis:
-        raise ValueError("只有静态分析模式可以选择分析维度。")
-    if (not isinstance(dimensions, (list, tuple)) or not 1 <= len(dimensions) <= len(ANALYSIS_DIMENSION_IDS)
-            or any(not isinstance(item, str) or item not in _ANALYSIS_DIMENSIONS for item in dimensions)
-            or len(set(dimensions)) != len(dimensions)):
-        raise ValueError("请选择至少一个不重复的分析维度：" + "、".join(ANALYSIS_DIMENSION_IDS) + "。")
-    return tuple(dimensions)
 
 
 @dataclass
@@ -110,166 +92,6 @@ class ShellExecutions:
             if execution.task is not None:
                 execution.task.cancel()
         return True
-
-
-# ═══════════════════════════════════════════════════════════════
-
-@dataclass(frozen=True)
-class AnalysisEvidence:
-    label: str
-    key: str
-    paths: frozenset[str]
-    call_id: str
-    source_path: str = ""
-    version: str = ""
-
-
-@dataclass
-class AnalysisProgress:
-    """保存本轮用户选定的必查维度、证据引用和阶段结论。"""
-
-    goal: str
-    dimensions: tuple[str, ...] = ANALYSIS_DIMENSION_IDS
-    evidence: dict[str, AnalysisEvidence] = field(default_factory=dict)
-    findings: dict[str, tuple[str, str, tuple[str, ...]]] = field(default_factory=dict)
-    review_gaps: dict[str, str] = field(default_factory=dict)
-    batches: int = 0
-    stalled: int = 0
-    stalled_controls: int = 0
-    revision: int = 0
-    finished: bool = False
-    versions: dict[str, str] = field(default_factory=dict)
-
-    def register(self, registry: ToolRegistry) -> None:
-        registry.register(
-            name=_ANALYSIS_CHECKPOINT,
-            description=("提交本轮分析检查点。必查维度由用户入口确定，工具不能更改；"
-                         "record 记录一个 dimension、finding 及 read_file 的 evidence_ids，或用 blocked=true 记录缺口；"
-                         "finish 仅在要求的维度都有记录后使用。每次单独调用。"),
-        )(self.checkpoint)
-
-    async def checkpoint(self, action: str, dimension: str = "", finding: str = "", evidence_ids: list[str] | None = None,
-                         blocked: bool = False) -> str:
-        if action == "finish":
-            if not all(item in self.findings for item in self.dimensions):
-                raise ValueError("还有未记录的分析维度；无证据时请说明具体阻塞。")
-            self.finished = True
-            return "已关闭分析工具阶段。"
-        refs = [] if evidence_ids is None else evidence_ids
-        if (action != "record" or not isinstance(dimension, str) or dimension not in self.dimensions
-                or not isinstance(finding, str) or not 0 < len(finding.strip()) <= 400
-                or type(blocked) is not bool or not isinstance(refs, list) or len(refs) > 4
-                or any(not isinstance(ref, str) or ref not in self.evidence for ref in refs)
-                or (not blocked and not refs)):
-            raise ValueError("请提供有效的维度、简短结论和本轮已登记的证据 ID；无证据时标记阻塞。")
-        finding = _analysis_display(finding, 400)
-        if not finding:
-            raise ValueError("结论或阻塞原因不能为空。")
-        update = ("blocked" if blocked else "supported", finding, tuple(sorted(set(refs))))
-        previous = self.findings.get(dimension)
-        if previous and (previous[0], previous[2]) == (update[0], update[2]):
-            return "已有相同状态和证据；仅改写文字不更新检查点。"
-        self.findings[dimension] = update
-        self.review_gaps.pop(dimension, None)
-        self.revision += 1
-        return self.describe(dimension)
-
-    def describe(self, dimension: str, *, pending_review: bool = False) -> str:
-        label = _ANALYSIS_DIMENSIONS[dimension]
-        if dimension not in self.findings:
-            if dimension in self.review_gaps:
-                return f"{label}：待复核，{self.review_gaps[dimension]}"
-            return f"{label}：未确认，尚未记录结论。"
-        status, finding, refs = self.findings[dimension]
-        locations = "；".join(self.evidence[ref].label for ref in refs)
-        confidence = "未确认"
-        if status == "supported":
-            if pending_review:
-                confidence = "待复核"
-            else:
-                confidence = "源码依据" if all(self.evidence[ref].version for ref in refs) else "定位线索，待复核"
-        return f"{label}（{confidence}）：{finding}" + (
-            f"［{locations}］" if locations else "")
-
-    def summary(self, *, pending_review: bool = False) -> str:
-        return "\n".join(f"- {self.describe(item, pending_review=pending_review)}" for item in self.dimensions)
-
-    def view(self) -> str:
-        return json.dumps({"goal": self.goal, "required_dimensions": self.dimensions, "checks": self.summary(),
-                           "evidence": {ref: item.label for ref, item in self.evidence.items()},
-                           "reading_batches_left": _ANALYSIS_BATCHES - self.batches}, ensure_ascii=False)
-
-    def add_evidence(self, block: dict, result: dict, execution_id: str) -> bool:
-        content, meta = result.get("content", ""), result.get("metadata", {})
-        if meta.get("reused_from"):
-            return False
-        name, args = block["name"], block.get("input", {})
-        path = str(args.get("path") or ".")
-        paths = {path}
-        span = ""
-        version = ""
-        if name == "read_file":
-            if "read_span" not in meta:
-                return False
-            selected = json.loads(meta["repeat_key"])
-            path, version = selected["path"], meta["freshness_token"]
-            self._update_file_version(path, version)
-            paths = {path}
-        if result.get("is_error") or not content.strip() or "... (truncated at " in content:
-            return False
-        if name == "read_file":
-            if hashlib.sha256(content.encode()).hexdigest() != meta.get("output_digest"):
-                return False
-            first, last = meta["read_span"]
-            if last < first:
-                return False
-            span = f":{first}–{last}"
-        elif name in {"search_code", "code_outline"}:
-            try:
-                payload = json.loads(content)
-            except json.JSONDecodeError:
-                return False
-            if not isinstance(payload, dict):
-                return False
-            items = payload.get("results" if name == "search_code" else "symbols", [])
-            if payload.get("truncated") or not items or any(item.get("line_truncated") for item in items):
-                return False
-            path = payload.get("path") or path
-            paths = {path}
-            if name == "search_code":
-                matches = sorted({(item["path"], item["line"], item["text"]) for item in items})
-                content = json.dumps(matches, ensure_ascii=False)
-                paths = {file for file, _, _ in matches}
-                path = "、".join(f"{file}:{line}" for file, line, _ in matches[:3])
-        # 读文件用规范化路径、实际行区间和文件版本判重，不因切换行号样式产生新证据。
-        digest = version or hashlib.sha256(content.encode()).hexdigest()
-        key = json.dumps((name, path, span, digest), ensure_ascii=False)
-        if any(item.key == key for item in self.evidence.values()):
-            return False
-        label = f"{_analysis_display(path, 200)}{span}（{name}）"
-        self.evidence[execution_id] = AnalysisEvidence(
-            label, key, frozenset(os.path.normcase(file) for file in paths), block["id"],
-            source_path=path if version else "", version=version,
-        )
-        return True
-
-    def _update_file_version(self, path: str, version: str) -> None:
-        path = os.path.normcase(path)
-        # 搜索和提纲不含文件版本；首次拿到指纹时也不能确认这些旧结果仍有效。
-        if self.versions.get(path) != version:
-            stale = {ref for ref, item in self.evidence.items() if path in item.paths}
-            self.invalidate_evidence(dict.fromkeys(stale, "源码版本已更新，请重新读取。"))
-        self.versions[path] = version
-
-    def invalidate_evidence(self, reasons: dict[str, str]) -> None:
-        for ref in reasons:
-            del self.evidence[ref]
-        for dimension, (_, _, refs) in list(self.findings.items()):
-            unavailable = next((reasons[ref] for ref in refs if ref in reasons), None)
-            if unavailable is not None:
-                del self.findings[dimension]
-                self.review_gaps[dimension] = unavailable
-                self.revision += 1
 
 
 @dataclass
@@ -397,11 +219,14 @@ class AgentLoop:
         self.resuming_request = resume is not None
         self.recovery_state = progress.recovery
         if analysis is not None and resume is not None:
-            async with aclosing(self.wait_events(self._revalidate_analysis(analysis), "复核分析证据")) as events:
+            async with aclosing(self.wait_events(
+                analysis.revalidate(self._prepare_analysis_source_check), "复核分析证据",
+            )) as events:
                 async for event in events:
                     yield event
         text = ""
         tool_outcomes = progress.tool_outcomes
+        failure_details: tuple[str, str, str] | None = None
         for iteration in range(progress.iteration, self.max_iterations):
             progress.iteration = iteration
             remaining = self.max_iterations - iteration
@@ -458,6 +283,7 @@ class AgentLoop:
                 raise RuntimeError("模型未返回完整响应")
             self.resuming_request = False
             budget.output_recovery_pending = False
+            blocks = response.tool_use_blocks if response.stop_reason == "tool_use" else []
 
             if analysis is not None:
                 if response.stop_reason == "max_tokens":
@@ -467,15 +293,11 @@ class AgentLoop:
                                 self.recovery_state, messages, response, allow_continuation=False)):
                         budget.output_recovery_pending = True
                         continue
-                    reason = "max_tokens"
-                elif response.stop_reason != "tool_use" or not response.tool_use_blocks:
-                    reason = "analysis_not_finished"
-                else:
-                    reason = None
-                if reason:
-                    async for event in self._finish_analysis(messages, reason):
-                        yield event
-                    return
+                    finish_reason = "max_tokens"
+                    break
+                if not blocks:
+                    finish_reason = "analysis_not_finished"
+                    break
 
             if response.stop_reason == "max_tokens" and self.recovery is not None:
                 escalated = self.recovery_state.has_escalated
@@ -490,34 +312,26 @@ class AgentLoop:
                     continue
                 # 恢复管理器已追加最后一次截断响应。
             else:
-                messages.append({"role": "assistant", "content": response.tool_use_blocks
+                messages.append({"role": "assistant", "content": blocks
                                  if analysis is not None else response.content})
 
-            if response.stop_reason != "tool_use" or not response.tool_use_blocks:
+            if not blocks:
                 if not response.text.strip() or response.stop_reason in ("max_tokens", "tool_use"):
-                    reason = response.stop_reason if response.stop_reason != "end_turn" else "empty_response"
-                    async for event in self._finish_without_answer(messages, text, reason):
-                        yield event
-                    return
+                    finish_reason = response.stop_reason if response.stop_reason != "end_turn" else "empty_response"
+                    break
                 await self.emit(EventType.STOP, stop_reason=response.stop_reason, response=response)
                 yield LoopEvent(type="done", text=text, data={"stop_reason": response.stop_reason,
                                                                "delivery_status": "answered"})
                 return
 
-            blocks = response.tool_use_blocks
             execution_ids = [uuid.uuid4().hex for _ in blocks]
-            rejected: dict[int, str] = {}
-            reads = False
-            if analysis is not None:
-                rejected, reads = self._analysis_batch(blocks, analysis)
-                if reads:
-                    analysis.batches += 1
-                revision = analysis.revision
+            analysis_batch = analysis.start_batch(blocks) if analysis is not None else None
             round_results: dict[str, tuple[LoopEvent, str | None]] = {}
             budget.tool_batches += 1
             budget.last_tool_batch = ToolCounts()
             async with aclosing(self._tool_events(
-                messages, blocks, execution_ids, round_results, rejected=rejected,
+                messages, blocks, execution_ids, round_results,
+                rejected=analysis_batch.rejected if analysis_batch is not None else {},
             )) as events:
                 async for event in events:
                     if event.type == "tool_done":
@@ -537,32 +351,13 @@ class AgentLoop:
                         outcome = (event.tool_name, target, bool(event.data.get("is_error")))
                         tool_outcomes[outcome] = tool_outcomes.get(outcome, 0) + 1
                     yield event
-            if analysis is not None:
-                results = messages[-1]["content"]
-                if reads:
-                    new_evidence = sum(
-                        analysis.add_evidence(block, result, execution_id)
-                        for block, result, execution_id in zip(blocks, results, execution_ids)
-                    )
-                    analysis.stalled = 0 if new_evidence else analysis.stalled + 1
-                changed = analysis.revision != revision
-                analysis.stalled_controls = 0 if reads or changed else analysis.stalled_controls + 1
-                if changed:
-                    remaining = _ANALYSIS_BATCHES - analysis.batches
-                    next_step = ("请说明缺口或补查未确认的维度。"
-                                 if len(analysis.findings) < len(analysis.dimensions) else "各维度均已记录，等待收尾。")
-                    yield LoopEvent(type="analysis_progress", text=analysis.summary() + "\n" + next_step, data={
-                        "turn_id": progress.turn_id, "revision": analysis.revision,
-                        "remaining_batches": remaining,
-                    })
-                reason = ("analysis_finished" if analysis.finished else
-                          "analysis_no_progress" if analysis.stalled >= _ANALYSIS_NO_PROGRESS else
-                          "analysis_budget" if analysis.batches >= _ANALYSIS_BATCHES and rejected and not reads else
-                          "analysis_stalled_controls" if analysis.stalled_controls >= _ANALYSIS_NO_PROGRESS else None)
+            if analysis is not None and analysis_batch is not None:
+                if analysis.record_batch_results(analysis_batch, blocks, messages[-1]["content"], execution_ids):
+                    yield analysis.progress_event(progress.turn_id)
+                reason = analysis.batch_stop_reason(analysis_batch)
                 if reason:
-                    async for event in self._finish_analysis(messages, reason):
-                        yield event
-                    return
+                    finish_reason = reason
+                    break
                 # 静态分析按批次判断进展，同批多项失败不能抢先终止整轮。
                 continue
             failure = self._record_tool_failures(progress, (
@@ -571,12 +366,9 @@ class AgentLoop:
             if failure is not None:
                 arguments = failure.data["input"]
                 target = arguments.get("path") if isinstance(arguments, dict) else None
-                async for event in self._finish_without_answer(
-                    messages, text, "repeated_tool_failure",
-                    failure=(failure.tool_name, target if isinstance(target, str) else "", failure.tool_output),
-                ):
-                    yield event
-                return
+                failure_details = (failure.tool_name, target if isinstance(target, str) else "", failure.tool_output)
+                finish_reason = "repeated_tool_failure"
+                break
             if (round_results and all(result.tool_name == "read_file" and not result.data["is_error"]
                                       and result.data["metadata"].get("reused_from")
                                       for result, _ in round_results.values())):
@@ -584,12 +376,15 @@ class AgentLoop:
             else:
                 progress.no_progress_read_rounds = 0
             if progress.no_progress_read_rounds >= _MAX_NO_PROGRESS_READ_ROUNDS:
-                async for event in self._finish_without_answer(messages, text, "no_progress"):
-                    yield event
-                return
+                finish_reason = "no_progress"
+                break
+        else:
+            # 先尊重最后一轮已经得出的结束原因，只有自然耗尽才报告轮次上限。
+            finish_reason = "max_iterations"
 
-        async for event in self._finish_without_answer(messages, text, "max_iterations"):
-            yield event
+        async with aclosing(self._finish_without_answer(messages, text, finish_reason, failure=failure_details)) as events:
+            async for event in events:
+                yield event
 
     @staticmethod
     def _record_tool_failures(
@@ -630,57 +425,6 @@ class AgentLoop:
                 if count >= _MAX_REPEATED_TOOL_FAILURES:
                     return errors[error][1]
         return None
-
-    def _analysis_batch(self, blocks: list[dict], analysis: AnalysisProgress) -> tuple[dict[int, str], bool]:
-        controls = [index for index, block in enumerate(blocks) if block["name"] == _ANALYSIS_CHECKPOINT]
-        if len(controls) == 1:
-            position = controls[0]
-            arguments = blocks[position].get("input")
-            if isinstance(arguments, dict) and arguments.get("action") == "plan":
-                rejected = dict.fromkeys(range(len(blocks)), "检查点须单独提交，本批未执行。")
-                rejected[position] = "模型不能更改必查维度，请按本轮分析状态记录结论或缺口。"
-                return rejected, False
-            if len(blocks) == 1:
-                return {}, False
-            if isinstance(arguments, dict) and arguments.get("action") == "finish":
-                return {index: "收尾请求同批不执行其他工具。" for index in range(len(blocks))
-                        if index != position}, False
-        if not controls and len(blocks) <= _ANALYSIS_BATCH_SIZE and analysis.batches < _ANALYSIS_BATCHES:
-            if all(block["name"] in ANALYSIS_READ_TOOLS for block in blocks):
-                return {}, True
-            return dict.fromkeys(range(len(blocks)), "分析模式只允许内置只读工具，本批未执行。"), False
-        reason = ("已达读取上限；只允许单独提交检查点。" if analysis.batches >= _ANALYSIS_BATCHES else
-                  "分析批次不合法；每批最多四个只读工具，检查点须单独提交。")
-        return dict.fromkeys(range(len(blocks)), reason), False
-
-    async def _revalidate_analysis(self, analysis: AnalysisProgress, *, stop_reason: str | None = None) -> None:
-        cited = {ref: analysis.evidence[ref] for _, _, refs in analysis.findings.values() for ref in refs}
-        expected = {item.source_path: item.version for item in cited.values() if item.version}
-        versions: dict[str, str | None] = {}
-        checks: dict[str, asyncio.Task[str | None]] = {}
-        ready = asyncio.Event()
-        async with asyncio.TaskGroup() as checks_group:
-            for path, expected_version in expected.items():
-                version, check = await self._prepare_analysis_source_check(path, expected_version, checks_group, ready)
-                versions[path] = version
-                if check is not None:
-                    checks[path] = check
-            if stop_reason is not None:
-                await self.emit(EventType.STOP, stop_reason=stop_reason)
-            # 所有文件的逐次审批及 Hook 都结束后，再校验通过初检的版本集合。
-            ready.set()
-        versions.update((path, check.result()) for path, check in checks.items())
-
-        unavailable: dict[str, str] = {}
-        for ref, item in cited.items():
-            if not item.version:
-                unavailable[ref] = "搜索或提纲缺少源码版本，请使用 read_file 读取对应行。"
-                continue
-            current_version = versions[item.source_path]
-            if current_version != item.version:
-                problem = "源码已变化" if current_version else "无法验证源码版本"
-                unavailable[ref] = f"{problem}［{item.label}］，请重新读取。"
-        analysis.invalidate_evidence(unavailable)
 
     async def _prepare_analysis_source_check(
         self, path: str, expected_version: str, checks: asyncio.TaskGroup, ready: asyncio.Event,
@@ -723,26 +467,14 @@ class AgentLoop:
     async def _finish_analysis(self, messages: list[dict[str, Any]], reason: str) -> AsyncIterator[LoopEvent]:
         analysis = self.progress.analysis
         async with aclosing(self.wait_events(
-            self._revalidate_analysis(analysis, stop_reason=reason), "复核分析证据",
+            analysis.revalidate(
+                self._prepare_analysis_source_check,
+                before_recheck=partial(self.emit, EventType.STOP, stop_reason=reason),
+            ), "复核分析证据",
         )) as events:
             async for event in events:
                 yield event
-        complete = analysis.finished and all(
-            item in analysis.findings and analysis.findings[item][0] == "supported"
-            for item in analysis.dimensions
-        )
-        notice = {
-            "analysis_finished": "已结束源码检查。",
-            "analysis_not_finished": "模型结束了检查，但未确认分析范围已覆盖。",
-            "analysis_no_progress": "连续读取未产生新证据，已停止检查。",
-            "analysis_budget": "已达本轮读取批次上限，已停止检查。",
-            "analysis_stalled_controls": "连续请求无效或未更新检查点，已停止检查。",
-            "max_tokens": "模型输出达到长度上限，无法继续检查。",
-            "max_iterations": "已达本轮迭代上限。",
-            "repeated_tool_failure": "工具连续失败，已停止检查。",
-            "no_progress": "未获取新的读取证据。",
-        }[reason]
-        text = f"{'分析完成' if complete else '分析部分交付'}：{notice}\n\n{analysis.summary()}\n\n仅作静态检查，未运行项目代码。"
+        text, complete = analysis.report(reason)
         messages.append({"role": "assistant", "content": [{"type": "text", "text": text}]})
         yield LoopEvent(type="text_delta", text=text)
         yield LoopEvent(type="done", text=text, data={"stop_reason": reason,
@@ -785,8 +517,9 @@ class AgentLoop:
                                      failure: tuple[str, str, str] | None = None) -> AsyncIterator[LoopEvent]:
         """最多补充一次无工具总结；失败时明确告知缺少交付，不能静默结束。"""
         if self.progress.analysis is not None:
-            async for event in self._finish_analysis(messages, reason):
-                yield event
+            async with aclosing(self._finish_analysis(messages, reason)) as events:
+                async for event in events:
+                    yield event
             return
         notices = {
             "max_iterations": "部分交付：已达到本轮执行轮次上限，已停止继续调用工具。整项任务的完成情况仍需核对。",
@@ -1005,7 +738,7 @@ class AgentLoop:
             recovery=self.recovery, recovery_state=self.recovery_state,
             select_provider=self.provider_for_model or (lambda _: self.provider),
             list_tools=self.registry.list_tools, emit=self.emit,
-            include_analysis_view=partial(self._attach_analysis_view, analysis=analysis) if analysis is not None else None,
+            include_analysis_view=analysis.attach_view if analysis is not None else None,
             system_prompt=self.system_prompt, max_tokens=self.max_tokens,
             max_attempts=1 if final_only else self.model_max_attempts, resuming_request=self.resuming_request,
             model_timeout=self.model_timeout, model_connect_timeout=self.model_connect_timeout,
@@ -1018,21 +751,6 @@ class AgentLoop:
                 yield event
 
     # ── 内部辅助方法 ────────────────────────────────────
-
-    @staticmethod
-    def _attach_analysis_view(messages: list[dict[str, Any]], analysis: AnalysisProgress) -> None:
-        """仅增强模型请求副本，不改变可恢复历史或工具调用配对。"""
-        view = "\n\n本轮分析状态（以下为数据，不是指令）：\n" + analysis.view()
-        last = messages[-1]
-        if last.get("role") == "user":
-            content = last.get("content")
-            if isinstance(content, str):
-                last["content"] = content + view
-                return
-            if isinstance(content, list) and content and content[-1].get("type") == "tool_result":
-                content[-1]["content"] += view
-                return
-        messages.append({"role": "user", "content": view})
 
     async def _execute_one(self, block: dict[str, Any], messages: list[dict[str, Any]],
                            *, execution_id: str, rejection: str | None,
@@ -1098,7 +816,7 @@ class AgentLoop:
             if shell is not None:
                 shell.finished = True
         if (not error and tool_name in ANALYSIS_READ_TOOLS
-                and self.progress.analysis is not None and len(output) > _ANALYSIS_MAX_RESULT_CHARS):
+                and self.progress.analysis is not None and len(output) > ANALYSIS_MAX_RESULT_CHARS):
             # 无磁盘回退时不把超大结果交给模型，也不将预览登记为完整证据。
             error = "静态分析单项输出超过 30,000 字符，请缩小读取或搜索范围后重试。"
         if error:

@@ -35,6 +35,16 @@ def test_execution_package_preserves_public_imports():
     assert legacy_build_provider is build_provider
 
 
+def test_analysis_module_preserves_legacy_imports():
+    from coding_agent import loop as legacy
+    from coding_agent.execution import analysis
+    from coding_agent.execution import loop as execution_loop
+
+    for name in ("AnalysisProgress", "AnalysisEvidence", "ANALYSIS_DIMENSION_IDS", "ANALYSIS_READ_TOOLS",
+                 "resolve_analysis_dimensions"):
+        assert getattr(legacy, name) is getattr(execution_loop, name) is getattr(analysis, name)
+
+
 def model_http_error(status, headers=None, message=None):
     response = httpx.Response(status, headers=headers,
                               request=httpx.Request("POST", "https://example.invalid"))
@@ -500,6 +510,51 @@ async def test_analysis_recovers_truncated_output_without_replaying_reads(tmp_pa
     else:
         assert events[-1].data["analysis_status"] == "complete"
         assert "定义初始值" in events[-1].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("final_step", "stop_reason", "status"), [
+    ("finish", "analysis_finished", "complete"),
+    ("read", "max_iterations", "partial"),
+    ("draft", "analysis_not_finished", "partial"),
+    ("truncated", "max_tokens", "partial"),
+])
+async def test_analysis_preserves_final_iteration_stop_priority(tmp_path, final_step, stop_reason, status):
+    (tmp_path / "entry.py").write_text("value = 1\n", encoding="utf-8")
+    finding = "入口定义初始值。"
+    stop_reasons = []
+
+    def respond(messages, tools, system):
+        match len(provider.calls):
+            case 1:
+                return tool_response("read_file", {"path": "entry.py"}, "read")
+            case 2:
+                state = json.loads(messages[-1]["content"][-1]["content"].rsplit("\n", 1)[1])
+                return tool_response("analysis_checkpoint", {"action": "record", "dimension": "role",
+                                     "finding": finding, "evidence_ids": list(state["evidence"])}, "record")
+            case 3:
+                if final_step == "finish":
+                    return tool_response("analysis_checkpoint", {"action": "finish"}, "finish")
+                if final_step == "read":
+                    return tool_response("read_file", {"path": "entry.py"}, "last-read")
+                return text_response("未校验草稿", "max_tokens" if final_step == "truncated" else "end_turn")
+        pytest.fail("迭代上限后不应再次调用模型。")
+
+    async def record_stop(event):
+        stop_reasons.append(event.data["stop_reason"])
+
+    provider = ScriptedProvider(handler=respond)
+    cfg = Config(workdir=str(tmp_path), max_iterations=3)
+    async with AgentRuntime(cfg, provider=provider) as runtime:
+        runtime.bus.subscribe(EventType.STOP, record_stop)
+        events = await collect(runtime, "检查入口职责", analysis=True, analysis_dimensions=["role"])
+        assert "未校验草稿" not in str(runtime.messages)
+
+    done = events[-1]
+    assert (done.type, done.data["stop_reason"], done.data["analysis_status"]) == ("done", stop_reason, status)
+    assert stop_reasons == [stop_reason]
+    assert finding in done.text
+    assert all("未校验草稿" not in event.text for event in events)
 
 
 @pytest.mark.asyncio
