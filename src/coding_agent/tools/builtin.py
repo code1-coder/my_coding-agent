@@ -12,10 +12,8 @@ from typing import Any
 from coding_agent.tools.base import Tool, ToolResult
 
 # 旧调用方和进程回收测试需要访问与 Shell 实现相同的对象。
-from coding_agent.tools.shell import (
-    BashTool as BashTool,
-    _WindowsProcessJob as _WindowsProcessJob,
-)
+from coding_agent.tools._process_tree import _WindowsProcessJob as _WindowsProcessJob
+from coding_agent.tools.shell import BashTool as BashTool
 
 
 def _safe_path(workdir: Path, rel: str) -> Path:

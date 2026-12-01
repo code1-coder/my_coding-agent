@@ -302,6 +302,37 @@ async def test_bash_stops_detached_descendants_with_redirected_output(tmp_path, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform not in ("win32", "linux"), reason="需要进程树监管")
+async def test_bash_normal_exit_waits_for_detached_child(tmp_path):
+    script = tmp_path / "normal_exit.py"
+    script.write_text(
+        "import os, pathlib, subprocess, sys, time\n"
+        "if len(sys.argv) == 1:\n"
+        "    pathlib.Path('parent.pid').write_text(str(os.getpid()))\n"
+        "    subprocess.Popen([sys.executable, __file__, 'child'], stdin=subprocess.DEVNULL,\n"
+        "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+        "                     start_new_session=os.name != 'nt')\n"
+        "    sys.exit(17)\n"
+        "pathlib.Path('ready').write_text(str(os.getpid()))\n"
+        "while not pathlib.Path('release').exists(): time.sleep(0.01)\n"
+        "pathlib.Path('finished').touch()\n", encoding="utf-8",
+    )
+    task = asyncio.create_task(BashTool(tmp_path).aexecute(f'"{sys.executable}" "{script}"'))
+    try:
+        async with asyncio.timeout(10):
+            while not (tmp_path / "ready").exists() or _process_running(int((tmp_path / "parent.pid").read_text())):
+                await asyncio.sleep(0.01)
+        assert not task.done()
+    finally:
+        (tmp_path / "release").touch()
+        result = await asyncio.wait_for(task, 10)
+    assert (tmp_path / "finished").exists()
+    assert not _process_running(int((tmp_path / "ready").read_text()))
+    assert result.execution["exit_code"] == 17
+    assert result.execution["termination_confirmed"] is True
+
+
+@pytest.mark.asyncio
 async def test_bash_refuses_unverified_platform_before_launch(tmp_path, monkeypatch):
     if os.name == "nt":
         pytest.skip("Unix platform guard")
