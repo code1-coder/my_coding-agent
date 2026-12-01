@@ -328,7 +328,7 @@ deny_list:                 # bash 命令的硬阻止子串，可按需补充
 | `src/coding_agent/loop.py`、`src/coding_agent/runtime.py` | 旧公共导入的兼容入口 |
 | `src/coding_agent/config.py` | 配置加载和验证 |
 | `src/coding_agent/providers/` | 模型服务接口适配 |
-| `src/coding_agent/tools/` | 内置工具、注册表和 MCP 集成 |
+| `src/coding_agent/tools/` | `shell.py` 负责 Shell 执行与进程树回收，`builtin.py` 负责文件操作。包内还包含代码工具、注册表和 MCP 集成 |
 | `src/coding_agent/security/` | 权限检查 |
 | `src/coding_agent/context/` | 上下文压缩和错误恢复 |
 | `src/coding_agent/memory/` | 跨会话记忆的选择、提取和合并 |

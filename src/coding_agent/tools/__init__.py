@@ -4,7 +4,6 @@ from pathlib import Path
 
 from coding_agent.tools.base import Tool, ToolResult, tool_result
 from coding_agent.tools.builtin import (
-    BashTool,
     EditFileTool,
     GlobTool,
     ReadFileTool,
@@ -12,6 +11,7 @@ from coding_agent.tools.builtin import (
 )
 from coding_agent.tools.code import CodeOutlineTool, GitDiffTool, GitStatusTool, SearchCodeTool
 from coding_agent.tools.patch import ApplyPatchTool
+from coding_agent.tools.shell import BashTool
 
 __all__ = [
     "Tool",

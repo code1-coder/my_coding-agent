@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from coding_agent.tools.base import ToolResult, tool_result
-from coding_agent.tools.builtin import _current_shell_output
+from coding_agent.tools.shell import _current_shell_output
 
 from .events import LoopEvent
 
