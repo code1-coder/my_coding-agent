@@ -27,10 +27,10 @@
         role="tester",
         bus=FileMailbox(),
         task_board=TaskBoard(),
-        llm_call=provider.create_message,
+        llm_call=sync_llm_call,
     )
 
-    await lifecycle.run(prompt="运行测试套件并报告结果")
+    summary = lifecycle.run(initial_prompt="运行测试套件并报告结果")
 """
 
 from __future__ import annotations
@@ -92,8 +92,8 @@ class IdlePollResult:
 class AgentLifecycle:
     """管理单个自主智能体的 WORK→IDLE→SHUTDOWN 循环。
 
-    使用同步模式运行，适合放在后台线程中。在原生异步环境中，将阻塞调用
-    包装在 ``asyncio.to_thread`` 中即可。
+    ``run`` 接受同步模型回调，调用线程会阻塞到队友关闭。应用通过宿主事件循环
+    调度 ``run_async``，由 Runtime 提供可取消的 ``run_turn`` 回调。
 
     用法::
 
@@ -102,7 +102,7 @@ class AgentLifecycle:
             role="backend-dev",
             bus=mailbox,
             task_board=board,
-            llm_call=provider.create_message,
+            llm_call=sync_llm_call,
             tools=my_tools,
         )
         result = lifecycle.run(initial_prompt="运行测试套件")

@@ -316,6 +316,28 @@ class TestAgentPool:
         assert "Found 3 files." in result
 
     @pytest.mark.asyncio
+    async def test_dispatch_propagates_cancellation_to_llm_callback(self, tmp_path):
+        started = asyncio.Event()
+        finished = asyncio.Event()
+
+        async def wait_for_model(messages, tools, system, max_tokens):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                finished.set()
+
+        pool = AgentPool(workdir=tmp_path, size=1, llm_call=wait_for_model)
+        task = asyncio.create_task(pool.dispatch("等待模型", role="explorer"))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+        assert finished.is_set()
+
+    @pytest.mark.asyncio
     async def test_dispatch_executes_tools(self, tmp_path):
         """子智能体调用工具、接收结果，再返回文本。"""
         (tmp_path / "a.txt").write_text("hello")
@@ -507,7 +529,10 @@ class TestAgentLifecycle:
         )
         result = lc.run("Run tests")
         # 应完成任务并发送摘要
-        assert "All done." in result
+        assert result == "All done."
+        assert [(msg["from"], msg["type"], msg["content"]) for msg in bus.read_inbox("lead")] == [
+            ("test-agent", "result", result),
+        ]
         llm.assert_called_once()
 
     def test_identity_injection(self, tmp_path):
