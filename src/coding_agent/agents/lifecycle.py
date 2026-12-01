@@ -38,12 +38,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Awaitable
 
 from coding_agent.agents.outcome import ChildTurnResult
+from coding_agent.agents.tasks import Task, TaskBoard
 
 logger = logging.getLogger(__name__)
 
@@ -117,7 +119,7 @@ class AgentLifecycle:
         llm_call: Callable[..., Any],
         tools: list[dict[str, Any]] | None = None,
         tool_handlers: dict[str, Any] | None = None,
-        task_board: Any | None = None,  # 任务看板（TaskBoard）
+        task_board: TaskBoard | None = None,
         workdir: Path | str | None = None,
         poll_interval: float = POLL_INTERVAL,
         idle_timeout: float = IDLE_TIMEOUT,
@@ -171,7 +173,8 @@ class AgentLifecycle:
     # ── WORK 阶段 ─────────────────────────────────────────────
 
     async def run_async(self, initial_prompt: str, *,
-                        run_turn: Callable[..., Awaitable[str | ChildTurnResult]]) -> str:
+                        run_turn: Callable[..., Awaitable[str | ChildTurnResult]],
+                        workspace_lock: asyncio.Lock | None = None) -> str:
         """在应用所属事件循环运行生命周期，共用带 Hook 和权限检查的运行器。"""
         self._messages = [{"role": "user", "content": initial_prompt}]
         self._state = LifecycleState.WORK
@@ -193,16 +196,15 @@ class AgentLifecycle:
                     self._state = LifecycleState.IDLE
                     deadline = time.monotonic() + self._idle_timeout
                 elif self._task_board is not None:
-                    tasks = self._task_board.find_unclaimed()
-                    if tasks:
-                        task = tasks[0]
-                        claimed = self._task_board.claim(task.id, owner=self.name)
-                        if "Claimed" in claimed:
-                            self._messages.append({"role": "user", "content": (
-                                f"<auto-claimed>任务 {task.id}: {task.subject}\n{task.description}</auto-claimed>"
-                            )})
-                            self._state = LifecycleState.WORK
-                            continue
+                    # 应用的队友与 Web、工具共用工作区锁，只在扫描及认领时持锁。
+                    async with workspace_lock if workspace_lock is not None else nullcontext():
+                        task = self._claim_next_task()
+                    if task is not None:
+                        self._messages.append({"role": "user", "content": (
+                            f"<auto-claimed>任务 {task.id}: {task.subject}\n{task.description}</auto-claimed>"
+                        )})
+                        self._state = LifecycleState.WORK
+                        continue
                 if self._state == LifecycleState.IDLE:
                     if time.monotonic() >= deadline:
                         break
@@ -322,25 +324,30 @@ class AgentLifecycle:
                     return
 
             # ── 扫描任务看板 ─────────────────────────────────
-            if self._task_board:
-                unclaimed = self._task_board.find_unclaimed()
-                if unclaimed:
-                    task = unclaimed[0]
-                    result = self._task_board.claim(task.id, owner=self.name)
-                    if "Claimed" in result:
-                        self._messages.append({
-                            "role": "user",
-                            "content": f"<auto-claimed>任务 {task.id}: {task.subject}</auto-claimed>",
-                        })
-                        logger.info("[%s] IDLE → WORK（已认领: %s）", self.name, task.subject)
-                        self._state = LifecycleState.WORK
-                        return
+            task = self._claim_next_task()
+            if task is not None:
+                self._messages.append({
+                    "role": "user",
+                    "content": f"<auto-claimed>任务 {task.id}: {task.subject}</auto-claimed>",
+                })
+                logger.info("[%s] IDLE → WORK（已认领: %s）", self.name, task.subject)
+                self._state = LifecycleState.WORK
+                return
 
         # 超时
         logger.info("[%s] IDLE 超时（%ss），关闭中", self.name, self._idle_timeout)
         self._state = LifecycleState.SHUTDOWN
 
     # ── 辅助方法 ────────────────────────────────────────────
+
+    def _claim_next_task(self) -> Task | None:
+        if self._task_board is None:
+            return None
+        candidates = self._task_board.find_unclaimed()
+        if not candidates:
+            return None
+        result = self._task_board.try_claim(candidates[0].id, owner=self.name)
+        return result.task if result.status == "claimed" else None
 
     def _handle_inbox(self, msgs: list[dict[str, Any]]) -> bool:
         """处理协议消息。返回 True 表示收到关闭请求。"""

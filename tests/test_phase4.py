@@ -420,6 +420,14 @@ class TestTaskBoard:
         blocked = board.create("Blocked", blockedBy=[dep.id])
         assert board.can_start(blocked.id) is False
 
+    def test_claim_reports_unfinished_and_missing_dependencies(self, board):
+        dependency = board.create("未完成")
+        task = board.create("等待", blockedBy=[dependency.id, "missing"])
+        assert board.claim(task.id, "worker") == (
+            f"Cannot start — blocked by: {task.blockedBy}, missing deps: ['missing']"
+        )
+        assert board.get(task.id) == task
+
     def test_complete_reports_unblocked(self, board):
         dep = board.create("Dep")
         board.claim(dep.id, owner="agent")
@@ -495,6 +503,69 @@ from coding_agent.agents.team import FileMailbox
 
 
 class TestAgentLifecycle:
+    @pytest.mark.asyncio
+    async def test_cancel_while_waiting_to_claim_leaves_task_available(self, tmp_path):
+        waiting = asyncio.Event()
+
+        class ObservableLock(asyncio.Lock):
+            async def acquire(self):
+                if self.locked():
+                    waiting.set()
+                return await super().acquire()
+
+        async def run_turn(*_):
+            return "完成初始工作"
+
+        lock = ObservableLock()
+        board = TaskBoard(workdir=tmp_path)
+        task = board.create("待领取")
+        bus = FileMailbox(workdir=tmp_path)
+        agent = AgentLifecycle(name="worker", role="tester", bus=bus, task_board=board,
+                               llm_call=MagicMock(), workdir=tmp_path, poll_interval=0, idle_timeout=5)
+        async with lock:
+            running = asyncio.create_task(agent.run_async("开始", run_turn=run_turn, workspace_lock=lock))
+            try:
+                await asyncio.wait_for(waiting.wait(), timeout=2)
+            finally:
+                running.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await running
+        assert board.get(task.id) == task
+        assert bus.read_inbox("lead") == []
+
+    @pytest.mark.parametrize("use_async", [False, True])
+    def test_lost_claim_does_not_start_another_work_turn(self, tmp_path, use_async):
+        class ContestedBoard(TaskBoard):
+            def find_unclaimed(self):
+                candidates = super().find_unclaimed()
+                if candidates:
+                    # 模拟候选选出后被另一方预留，拒绝文本中恰有 Claimed。
+                    reserved = self.get(candidates[0].id)
+                    reserved.owner = "AlreadyClaimed"
+                    self.update(reserved)
+                return candidates
+
+        board = ContestedBoard(workdir=tmp_path)
+        task = board.create("待认领")
+        prompts = []
+
+        def respond(messages, *_):
+            prompts.append(str(messages))
+            return MagicMock(content=[{"type": "text", "text": "完成"}], stop_reason="end_turn")
+
+        agent = AgentLifecycle(name="worker", role="tester", bus=FileMailbox(workdir=tmp_path),
+                               task_board=board, llm_call=respond, workdir=tmp_path,
+                               poll_interval=0.001, idle_timeout=0.1)
+        if use_async:
+            async def run_turn(messages, *_):
+                return respond(messages).content[0]["text"]
+
+            asyncio.run(agent.run_async("初始工作", run_turn=run_turn))
+        else:
+            agent.run("初始工作")
+        assert board.get(task.id).owner == "AlreadyClaimed"
+        assert not any("<auto-claimed>" in prompt for prompt in prompts)
+
     def test_instantiation(self, tmp_path):
         bus = FileMailbox(workdir=tmp_path)
         llm = MagicMock()

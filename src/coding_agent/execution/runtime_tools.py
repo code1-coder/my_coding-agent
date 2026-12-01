@@ -111,7 +111,9 @@ def register_runtime_tools(runtime: AgentRuntime, registry: ToolRegistry, *, age
             return await runtime._run_child_result(messages, system, agent_name=name,
                                                    registry=child_registry, max_iterations=max_turns)
 
-        return runtime.team.spawn_async(name, lambda: lifecycle.run_async(prompt, run_turn=run_turn))
+        return runtime.team.spawn_async(name, lambda: lifecycle.run_async(
+            prompt, run_turn=run_turn, workspace_lock=runtime.workspace_lock,
+        ))
 
     @registry.register(name="list_teammates", description="列出当前仍在运行的队友。")
     async def list_teammates() -> str:

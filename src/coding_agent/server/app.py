@@ -235,9 +235,10 @@ async def transition_task(task_id: str, body: TaskActionRequest):
         except (ValueError, FileNotFoundError):
             raise HTTPException(404, "任务不存在")
         if body.action == "claim":
-            if task.status != "pending" or task.owner or not board.can_start(task_id):
+            result = board.try_claim(task_id, owner="manual")
+            if result.status != "claimed":
                 raise HTTPException(409, "任务已被认领、状态已变化或仍有未完成的依赖")
-            board.claim(task_id, owner="manual")
+            return {"task": result.task.to_dict()}
         else:
             if task.status != "in_progress":
                 raise HTTPException(409, "只能完成正在处理的任务")
