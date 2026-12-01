@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketState
 
 import coding_agent.server.app as server
 from coding_agent.config import Config
@@ -45,11 +46,67 @@ def test_web_reuses_runtime_and_isolates_session_history(configured_server):
             assert events[0] == {"type": "text_delta", "text": "网页回复"}
             assert events[-1]["type"] == "done"
         assert len(providers) == 2
-        assert len(server.sessions["a"]) == 4
-        assert len(server.sessions["b"]) == 2
-        assert server.runtimes["a"].usage.total_tokens > 0
+        assert len(server.app.state.web.runtimes["a"].messages) == 4
+        assert len(server.app.state.web.runtimes["b"].messages) == 2
+        assert server.app.state.web.runtimes["a"].usage.total_tokens > 0
     assert all(provider.closed for provider in providers)
-    assert not server.runtimes
+    assert not hasattr(server.app.state, "web")
+
+
+@pytest.mark.asyncio
+async def test_lifespan_closes_concurrent_chats_and_pending_approval(configured_server, monkeypatch):
+    model_started = asyncio.Event()
+    model_stopped = asyncio.Event()
+    approval = asyncio.Future()
+
+    class WaitingProvider(ScriptedProvider):
+        async def stream_message(self, *args, **kwargs):
+            model_started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                model_stopped.set()
+            yield  # 异步生成器与真实 Provider 使用同一取消路径。
+
+    waiting = WaitingProvider()
+    gated = ScriptedProvider([tool_response("bash", {"command": "rm example.txt"})])
+    providers = iter([waiting, gated])
+    monkeypatch.setattr(server, "_get_provider", lambda _: next(providers))
+
+    async def observe(scope, receive, send):
+        async def forward(message):
+            body = message.get("body", b"")
+            if body.startswith(b"data: "):
+                event = json.loads(body[6:])
+                if event["type"] == "approval_required":
+                    approval.set_result(event["approval_id"])
+            await send(message)
+        await server.app(scope, receive, forward)
+
+    tasks = []
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=observe), base_url="http://test") as client:
+        try:
+            async with server.lifespan(server.app):
+                tasks.append(asyncio.create_task(client.post("/chat", json={"prompt": "等待", "session_id": "a"})))
+                await asyncio.wait_for(model_started.wait(), 3)
+                tasks.append(asyncio.create_task(client.post("/chat", json={
+                    "prompt": "等待审批", "session_id": "b", "stop_confirmation": True,
+                })))
+                approval_id = await asyncio.wait_for(approval, 3)
+                response = await client.post(f"/approvals/{approval_id}", json={"session_id": "a", "approved": True})
+                assert response.status_code == 403
+            assert model_stopped.is_set()
+            assert waiting.closed and gated.closed
+            responses = await asyncio.wait_for(asyncio.gather(*tasks), 3)
+            assert all(response.status_code == 200 for response in responses)
+            async with server.lifespan(server.app):
+                response = await client.post(f"/approvals/{approval_id}", json={"session_id": "b", "approved": True})
+                assert response.status_code == 404
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def test_web_delivers_result_after_real_file_write(configured_server, tmp_path, monkeypatch):
@@ -69,7 +126,7 @@ def test_web_delivers_result_after_real_file_write(configured_server, tmp_path, 
         assert events[-1]["text"] == visible
         assert sum(event["type"] == "tool_start" for event in events) == 1
         assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "verified"
-        assert server.sessions["delivery"][-1]["content"][0]["text"] == visible
+        assert server.app.state.web.runtimes["delivery"].messages[-1]["content"][0]["text"] == visible
 
 
 @pytest.mark.parametrize("summary", ["answer", "error", "tools", "timeout"])
@@ -282,7 +339,7 @@ def test_web_exposes_waiting_progress_and_model_timeout(configured_server, monke
         assert any(event["type"] == "warning" and event["phase"] == "model" for event in events)
         assert events[-1]["type"] == "error"
         assert "已停止等待" in events[-1]["message"]
-        assert not server.runtimes["stall"].turn_lock.locked()
+        assert not server.app.state.web.runtimes["stall"].turn_lock.locked()
     assert provider.closed
 
 
@@ -295,6 +352,9 @@ def test_health_empty_prompt_and_websocket_need_no_model(configured_server):
         with client.websocket_connect("/ws?session_id=ping-test") as ws:
             ws.send_text("ping")
             assert ws.receive_text() == "pong"
+        with client.websocket_connect("/ws?session_id=ping-test") as reconnected:
+            reconnected.send_text("ping")
+            assert reconnected.receive_text() == "pong"
     assert not providers
 
 
@@ -367,16 +427,16 @@ async def test_web_approval_round_trip_without_executing_shell(configured_server
     ])
     monkeypatch.setattr(server, "_get_provider", lambda _: provider)
     notifications = asyncio.Queue()
-    original_publish = server._publish
+    original_publish = server.WebState.publish
 
-    async def publish(session, payload):
+    async def publish(state, session, payload):
         if payload["type"] == "approval_required":
             notifications.put_nowait(payload)
-        await original_publish(session, payload)
+        await original_publish(state, session, payload)
 
-    monkeypatch.setattr(server, "_publish", publish)
+    monkeypatch.setattr(server.WebState, "publish", publish)
     async with server.lifespan(server.app):
-        runtime = await server._get_runtime("owner")
+        runtime = await server._get_runtime(server.app.state.web, "owner")
         execute = AsyncMock(return_value="模拟命令已执行")
         # 只替换实际执行器，保留公共权限管线与审批流程，测试中不运行 shell。
         runtime.registry.register_handler({"name": "bash"}, execute)
@@ -391,7 +451,7 @@ async def test_web_approval_round_trip_without_executing_shell(configured_server
             assert decode_events(response)[-1]["type"] == "done"
             assert execute.await_count == int(approved)
             assert (await client.post(url, json={"session_id": "owner", "approved": True})).status_code == 404
-        assert not server.pending_approvals
+        assert not server.app.state.web.pending_approvals
 
 
 @pytest.mark.asyncio
@@ -400,13 +460,17 @@ async def test_websocket_tool_events_only_reach_their_session(configured_server)
         def __init__(self, session_id):
             self.query_params = {"session_id": session_id}
             self.send_json = AsyncMock()
+            self.close = AsyncMock()
+            self.application_state = WebSocketState.CONNECTED
 
     first, other = Socket("one"), Socket("two")
     async with server.lifespan(server.app):
-        server.ws_connections.update({first, other})
-        await server._broadcast_ws({"session_id": "one", "type": "tool_use"})
+        server.app.state.web.ws_connections.update({first, other})
+        await server.app.state.web.broadcast({"session_id": "one", "type": "tool_use"})
         first.send_json.assert_awaited_once()
         other.send_json.assert_not_awaited()
+    first.close.assert_awaited_once_with(code=1001)
+    other.close.assert_awaited_once_with(code=1001)
 
 
 @pytest.mark.asyncio
@@ -423,15 +487,15 @@ async def test_cancelled_approval_cleans_up_and_next_turn_can_continue(configure
     started = asyncio.Future()
     tool_started = asyncio.Future()
     approval_ids = []
-    original_publish = server._publish
+    original_publish = server.WebState.publish
 
-    async def publish(session, payload):
+    async def publish(state, session, payload):
         if payload["type"] == "approval_required":
             approval_ids.append(payload["approval_id"])
             waiting.set()
-        await original_publish(session, payload)
+        await original_publish(state, session, payload)
 
-    monkeypatch.setattr(server, "_publish", publish)
+    monkeypatch.setattr(server.WebState, "publish", publish)
 
     async def app_with_event_observer(scope, receive, send):
         async def observe(message):
@@ -476,9 +540,9 @@ async def test_cancelled_approval_cleans_up_and_next_turn_can_continue(configure
                         assert result["execution"]["termination_confirmed"] is None
                         assert result["is_error"] is True
                 assert not (tmp_path / "launched").exists()
-                assert not server.pending_approvals
-                assert not server._subscribers["cancel-test"]
-                assert any(block.get("is_error") for message in server.sessions["cancel-test"]
+                assert not server.app.state.web.pending_approvals
+                assert "cancel-test" not in server.app.state.web.subscribers
+                assert any(block.get("is_error") for message in server.app.state.web.runtimes["cancel-test"].messages
                            if isinstance(message["content"], list) for block in message["content"])
                 response = await client.post("/approvals/" + approval_ids[0], json={
                     "session_id": "cancel-test", "approved": True,
@@ -695,7 +759,7 @@ async def test_web_stop_reports_real_process_tree_status(configured_server, tmp_
                     }
                     target = next(ref for ref in budget["evidence"] if ref["execution_id"] == ended["execution_id"])
                     assert target["outcome"] == ("failed" if confirmed else "termination_unconfirmed")
-                stored = next(block for message in server.sessions["owner"] for block in message["content"]
+                stored = next(block for message in server.app.state.web.runtimes["owner"].messages for block in message["content"]
                               if isinstance(block, dict) and block.get("tool_use_id") == tool["tool_id"])
                 assert stored["tool_use_id"] == tool["tool_id"]
                 assert stored["is_error"] is True

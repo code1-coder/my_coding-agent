@@ -336,7 +336,7 @@ deny_list:                 # bash 命令的硬阻止子串，可按需补充
 | `src/coding_agent/hooks/` | 事件总线及回调 |
 | `src/coding_agent/skills/` | 技能目录扫描与内容加载 |
 | `src/coding_agent/prompt.py` | 系统提示词组装和缓存 |
-| `src/coding_agent/server/` | FastAPI 网页后端 |
+| `src/coding_agent/server/` | `app.py` 提供 HTTP、SSE 和 WebSocket 入口，`state.py` 在应用生命周期内管理会话、审批、连接与对话任务 |
 | `src/coding_agent_cli/` | 命令行入口 |
 | `web/` | 工作台页面、样式、交互与本地图标资源 |
 | `skills/` | 项目技能说明 |
