@@ -41,7 +41,6 @@ from typing import Any, AsyncIterator, Callable
 
 from coding_agent.providers.base import LLMProvider, ProviderResponse
 from coding_agent.tools.base import Tool, ToolCancelledError, ToolResult, tool_result
-from coding_agent.tools.builtin import _current_shell_output
 from coding_agent.tools.registry import ToolRegistry
 from coding_agent.hooks.bus import Event, EventBus, EventType
 from coding_agent.security.permission import PermissionPipeline, Verdict
@@ -61,6 +60,7 @@ from .analysis import (
 )
 from .events import LoopEvent
 from .model_request import ModelRequest
+from .tool_batch import ShellExecutions, ToolBatch, _ShellExecution
 from .turn_budget import RequestPhase, ToolCounts, TurnBudget, maintenance_budget
 
 logger = logging.getLogger(__name__)
@@ -68,30 +68,6 @@ _MAX_NO_PROGRESS_READ_ROUNDS = 3
 _MAX_REPEATED_TOOL_FAILURES = 3
 _ToolCallKey = tuple[str, str]
 _ToolErrorKey = tuple[str, int | None] | str
-
-
-@dataclass
-class _ShellExecution:
-    task: asyncio.Task | None = None
-    stop_requested: bool = False
-    finished: bool = False
-
-
-class ShellExecutions:
-    """仅跟踪当前对话轮次的 Shell 执行，句柄不能跨轮次复用。"""
-
-    def __init__(self) -> None:
-        self._active: dict[str, _ShellExecution] = {}
-
-    def request_stop(self, execution_id: str) -> bool:
-        execution = self._active.get(execution_id)
-        if execution is None or execution.finished:
-            return False
-        if not execution.stop_requested:
-            execution.stop_requested = True
-            if execution.task is not None:
-                execution.task.cancel()
-        return True
 
 
 @dataclass
@@ -324,15 +300,17 @@ class AgentLoop:
                                                                "delivery_status": "answered"})
                 return
 
-            execution_ids = [uuid.uuid4().hex for _ in blocks]
             analysis_batch = analysis.start_batch(blocks) if analysis is not None else None
-            round_results: dict[str, tuple[LoopEvent, str | None]] = {}
             budget.tool_batches += 1
             budget.last_tool_batch = ToolCounts()
-            async with aclosing(self._tool_events(
-                messages, blocks, execution_ids, round_results,
+            batch = ToolBatch(
+                messages, blocks, execute_one=self._execute_one,
                 rejected=analysis_batch.rejected if analysis_batch is not None else {},
-            )) as events:
+                agent_name=self.agent_name, progress_interval=self.progress_interval,
+                shell_output=self.shell_output, shell_executions=self.shell_executions,
+                waiting_for_approval=self.permissions.is_waiting_for_approval if self.permissions else None,
+            )
+            async with aclosing(batch.events()) as events:
                 async for event in events:
                     if event.type == "tool_done":
                         execution = event.data.get("execution") or {}
@@ -352,7 +330,7 @@ class AgentLoop:
                         tool_outcomes[outcome] = tool_outcomes.get(outcome, 0) + 1
                     yield event
             if analysis is not None and analysis_batch is not None:
-                if analysis.record_batch_results(analysis_batch, blocks, messages[-1]["content"], execution_ids):
+                if analysis.record_batch_results(analysis_batch, blocks, messages[-1]["content"], batch.execution_ids):
                     yield analysis.progress_event(progress.turn_id)
                 reason = analysis.batch_stop_reason(analysis_batch)
                 if reason:
@@ -361,7 +339,7 @@ class AgentLoop:
                 # 静态分析按批次判断进展，同批多项失败不能抢先终止整轮。
                 continue
             failure = self._record_tool_failures(progress, (
-                round_results[execution_id] for execution_id in execution_ids
+                batch.results[execution_id] for execution_id in batch.execution_ids
             ))
             if failure is not None:
                 arguments = failure.data["input"]
@@ -369,9 +347,9 @@ class AgentLoop:
                 failure_details = (failure.tool_name, target if isinstance(target, str) else "", failure.tool_output)
                 finish_reason = "repeated_tool_failure"
                 break
-            if (round_results and all(result.tool_name == "read_file" and not result.data["is_error"]
+            if (batch.results and all(result.tool_name == "read_file" and not result.data["is_error"]
                                       and result.data["metadata"].get("reused_from")
-                                      for result, _ in round_results.values())):
+                                      for result, _ in batch.results.values())):
                 progress.no_progress_read_rounds += 1
             else:
                 progress.no_progress_read_rounds = 0
@@ -614,116 +592,6 @@ class AgentLoop:
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-
-    async def _tool_events(
-        self, messages, blocks, execution_ids, round_results: dict[str, tuple[LoopEvent, str | None]],
-        *, rejected: dict[int, str],
-    ) -> AsyncIterator[LoopEvent]:
-        cancelled_results: dict[str, ToolResult] = {}
-        output_ready = asyncio.Event()
-        output_chunks: dict[tuple[int, str], list[str]] = {}
-        shells = {execution_id: _ShellExecution()
-                  for index, (block, execution_id) in enumerate(zip(blocks, execution_ids))
-                  if self.shell_executions is not None and index not in rejected and block["name"] == "bash"}
-
-        async def execute(index: int, block: dict, execution_id: str):
-            def publish_output(channel: str, text: str) -> None:
-                output_chunks.setdefault((index, channel), []).append(text)
-                output_ready.set()
-
-            shell = shells.get(execution_id)
-            if shell is not None:
-                shell.task = asyncio.current_task()
-            token = _current_shell_output.set(publish_output if self.shell_output and block["name"] == "bash" else None)
-            try:
-                return await self._execute_one(block, messages, execution_id=execution_id,
-                                               rejection=rejected.get(index), cancelled_results=cancelled_results,
-                                               shell=shell)
-            finally:
-                _current_shell_output.reset(token)
-
-        tasks: list[asyncio.Task] = []
-        output_wait = None
-        if self.shell_executions is not None:
-            self.shell_executions._active.update(shells)
-        try:
-            for block, execution_id in zip(blocks, execution_ids):
-                yield LoopEvent(type="tool_start", tool_name=block["name"],
-                                tool_id=block["id"], data={"input": block.get("input", {}),
-                                "execution_id": execution_id, "agent": self.agent_name,
-                                **({"stoppable": True} if execution_id in shells else {})})
-            tasks = [asyncio.create_task(execute(index, block, execution_id))
-                     for index, (block, execution_id) in enumerate(zip(blocks, execution_ids))]
-            indexes = {task: index for index, task in enumerate(tasks)}
-            pending = set(tasks)
-            if self.shell_output and any(block["name"] == "bash" for block in blocks):
-                output_wait = asyncio.create_task(output_ready.wait())
-            while pending:
-                completed, _ = await asyncio.wait(
-                    pending | {output_wait} if output_wait else pending,
-                    timeout=self.progress_interval, return_when=asyncio.FIRST_COMPLETED,
-                )
-                output_available = bool(output_chunks)
-                if output_available:
-                    # 先清空本批缓冲再 yield，避免消费者等待时阻塞子进程读管道。
-                    chunks = output_chunks
-                    output_chunks = {}
-                    output_ready.clear()
-                    for (index, channel), parts in chunks.items():
-                        block = blocks[index]
-                        yield LoopEvent(type="tool_output_delta", tool_name=block["name"], tool_id=block["id"],
-                                        tool_output="".join(parts), data={
-                                            "execution_id": execution_ids[index], "stream": channel,
-                                            "agent": self.agent_name,
-                                        })
-                if output_wait in completed:
-                    completed.remove(output_wait)
-                    output_wait = asyncio.create_task(output_ready.wait())
-                pending.difference_update(completed)
-                waiting_tasks = [task for task in pending if not (
-                    self.permissions and self.permissions.is_waiting_for_approval(task))]
-                if not completed and not output_available and waiting_tasks:
-                    waiting = [{"tool_name": blocks[indexes[task]]["name"],
-                                "tool_id": blocks[indexes[task]]["id"]} for task in tasks
-                               if task in waiting_tasks]
-                    labels = ", ".join(f"{item['tool_name']} ({item['tool_id']})" for item in waiting[:5])
-                    yield LoopEvent(type="warning", text=f"仍在等待 {len(waiting_tasks)} 个工具：{labels}；可取消当前请求。",
-                                    data={"phase": "tools", "pending_tools": waiting, "agent": self.agent_name})
-                for task in sorted(completed, key=indexes.__getitem__):
-                    index = indexes[task]
-                    block = blocks[index]
-                    result, repeat_key = task.result()
-                    event = LoopEvent(type="tool_done", tool_name=block["name"],
-                                    tool_id=block["id"], tool_output=result.error or result.content,
-                                    data={"input": block.get("input", {}), "is_error": bool(result.error),
-                                          "execution": result.execution,
-                                          "metadata": {key: result.metadata[key]
-                                                       for key in ("reused_from", "repeat_count")
-                                                       if key in result.metadata},
-                                          "execution_id": execution_ids[index], "agent": self.agent_name})
-                    round_results[execution_ids[index]] = (event, repeat_key)
-                    yield event
-        finally:
-            if self.shell_executions is not None:
-                for execution_id in shells:
-                    self.shell_executions._active.pop(execution_id, None)
-            if output_wait is not None:
-                output_wait.cancel()
-            for execution_id, task in zip(execution_ids, tasks):
-                shell = shells.get(execution_id)
-                # 单条停止已经触发清理时，整轮停止只等待其结果。
-                if not task.done() and not (shell is not None and shell.stop_requested and task.cancelling()):
-                    task.cancel()
-            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
-            if output_wait is not None:
-                await asyncio.gather(output_wait, return_exceptions=True)
-            results = []
-            for index, (block, execution_id) in enumerate(zip(blocks, execution_ids)):
-                outcome = outcomes[index] if index < len(outcomes) else None
-                result = outcome[0] if isinstance(outcome, tuple) else cancelled_results.get(execution_id)
-                results.append(result.to_dict() if result is not None else
-                               tool_result(block["id"], error="本轮请求已中断，工具结果不可用。"))
-            messages.append({"role": "user", "content": results})
 
     async def _model_events(
         self, messages: list[dict[str, Any]], stream: bool, *, final_only: bool = False,

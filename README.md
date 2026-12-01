@@ -324,7 +324,7 @@ deny_list:                 # bash 命令的硬阻止子串，可按需补充
 
 | 路径 | 说明 |
 |------|------|
-| `src/coding_agent/execution/` | 共享执行层：`runtime.py` 管会话和资源，`loop.py` 编排单轮，`model_request.py` 管单次模型请求的尝试、超时和清理，`analysis.py` 管静态分析证据、批次和交付，`events.py` 定义共享事件，`runtime_tools.py` 注册运行时工具，`turn_budget.py` 记录预算，`_stream_text.py` 校正流式正文 |
+| `src/coding_agent/execution/` | 共享执行层：`runtime.py` 管会话和资源，`loop.py` 编排单轮，`model_request.py` 管单次模型请求的尝试、超时和清理，`analysis.py` 管静态分析证据、批次和交付，`tool_batch.py` 调度并发工具、处理停止和历史配对，`events.py` 定义共享事件，`runtime_tools.py` 注册运行时工具，`turn_budget.py` 记录预算，`_stream_text.py` 校正流式正文 |
 | `src/coding_agent/loop.py`、`src/coding_agent/runtime.py` | 旧公共导入的兼容入口 |
 | `src/coding_agent/config.py` | 配置加载和验证 |
 | `src/coding_agent/providers/` | 模型服务接口适配 |

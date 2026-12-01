@@ -9,7 +9,7 @@ from typing import Any, AsyncIterator
 
 import pytest
 
-from coding_agent.loop import AgentLoop, LoopEvent
+from coding_agent.loop import AgentLoop, LoopEvent, ShellExecutions
 from coding_agent.providers.base import (
     LLMProvider,
     ModelRequestError,
@@ -457,6 +457,51 @@ async def test_large_batch_reports_completed_tools_before_slow_tool_and_cleans_u
     finally:
         release.set()
         await events.aclose()
+
+
+@pytest.mark.asyncio
+async def test_stop_one_shell_preserves_sibling_and_request_order():
+    registry = ToolRegistry()
+    release = asyncio.Event()
+
+    @registry.register(name="bash")
+    async def controlled_shell(command: str):
+        if command != "fast":
+            await release.wait()
+        return command
+
+    names = ["keep", "stop", "fast"]
+    blocks = [{"type": "tool_use", "id": name, "name": "bash", "input": {"command": name}} for name in names]
+    provider = MockProvider([
+        ProviderResponse(content=blocks, stop_reason="tool_use"),
+        ProviderResponse(content=[{"type": "text", "text": "完成"}], stop_reason="end_turn"),
+    ])
+    handles = ShellExecutions()
+    messages = [{"role": "user", "content": "执行三条命令"}]
+    events = AgentLoop(provider, [], registry=registry, shell_executions=handles).run(messages)
+    try:
+        async with asyncio.timeout(5):
+            starts = [await anext(events) for _ in names]
+            assert all(event.type == "tool_start" and event.data["stoppable"] for event in starts)
+            ids = {event.tool_id: event.data["execution_id"] for event in starts}
+            fast = await anext(events)
+            assert (fast.type, fast.tool_id, fast.tool_output) == ("tool_done", "fast", "fast")
+            assert handles.request_stop(ids["stop"])
+            stopped = await anext(events)
+            assert (stopped.type, stopped.tool_id, stopped.data["is_error"]) == ("tool_done", "stop", True)
+            assert not handles.request_stop(ids["stop"])
+            release.set()
+            rest = [event async for event in events]
+            assert [(e.tool_id, e.tool_output) for e in rest if e.type == "tool_done"] == [("keep", "keep")]
+            assert rest[-1].type == "done"
+    finally:
+        release.set()
+        await events.aclose()
+
+    results = messages[2]["content"]
+    assert [item["tool_use_id"] for item in results] == names
+    assert [bool(item.get("is_error")) for item in results] == [False, True, False]
+    assert not any(handles.request_stop(handle) for handle in ids.values())
 
 
 @pytest.mark.asyncio
