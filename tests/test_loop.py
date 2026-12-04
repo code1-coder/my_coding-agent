@@ -110,7 +110,10 @@ async def test_stops_on_end_turn():
     text_output = "".join(e.text for e in events if e.type == "text_delta")
     assert text_output == "Hello!"
     assert events[-1].type == "done"
-    assert provider.call_count == 1
+    assert events[-1].data["delivery_status"] == "answered"
+    assert not any(event.type == "tool_start" for event in events)
+    budget = events[-1].data["budget"]
+    assert (budget["iterations_used"], budget["tool_batches"]) == (1, 0)
 
 
 @pytest.mark.asyncio
@@ -181,13 +184,15 @@ async def test_concurrent_tool_execution():
     loop = AgentLoop(provider=provider, tools=[EchoTool()])
     messages: list[dict] = [{"role": "user", "content": "echo two things"}]
 
-    await _collect_events(loop, messages)
+    events = await _collect_events(loop, messages)
 
     # 两个工具结果都应存在
     results = messages[2]["content"]
     assert len(results) == 2
     contents = {r["content"] for r in results}
     assert contents == {"echo: first", "echo: second"}
+    budget = events[-1].data["budget"]
+    assert (budget["iterations_used"], budget["tool_batches"], budget["tool_results"]["succeeded"]) == (2, 1, 2)
 
 
 @pytest.mark.asyncio

@@ -35,7 +35,7 @@ import logging
 import uuid
 from collections.abc import Iterable
 from contextlib import aclosing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, AsyncIterator, Callable
 
@@ -180,9 +180,8 @@ class AgentLoop:
         逐项产出：
             :class:`LoopEvent` 项，包括文本增量和最终的 ``done`` 事件。
 
-        每轮先把模型响应追加到 messages，再并发执行请求的工具，并将
-        工具结果作为用户消息写回。仅工具调用会触发下一轮；达到
-        max_iterations 后也会产出 done，以防模型持续调用工具。
+        一次主循环迭代处理一次逻辑模型请求，可执行一批工具并按调用顺序写回结果。
+        工具回填或输出恢复可触发下一次迭代；达到上限时，独立的收尾请求不计入主循环。
         """
         self.progress = progress = resume or TurnProgress(
             RecoveryState(current_model=self.provider.model_id), analysis=analysis, budget=budget or TurnBudget(),
@@ -259,45 +258,38 @@ class AgentLoop:
                 raise RuntimeError("模型未返回完整响应")
             self.resuming_request = False
             budget.output_recovery_pending = False
-            blocks = response.tool_use_blocks if response.stop_reason == "tool_use" else []
-
-            if analysis is not None:
-                if response.stop_reason == "max_tokens":
-                    # 截断的工具参数和草稿都不能入历史，升级预算后重新生成同一步。
-                    if (iteration + 1 < self.max_iterations and self.recovery is not None
-                            and self.recovery.handle_max_tokens(
-                                self.recovery_state, messages, response, allow_continuation=False)):
+            stop_reason = response.stop_reason
+            if stop_reason == "max_tokens":
+                # 只保留可续写的正文。截断的工具参数既不能执行，也不能作为未配对的调用写入历史。
+                truncated_text = [block for block in response.content if block["type"] == "text"]
+                keep_text = analysis is None and bool(response.text.strip())
+                if self.recovery is not None and iteration + 1 < self.max_iterations:
+                    escalated = self.recovery_state.has_escalated
+                    if self.recovery.handle_max_tokens(
+                        self.recovery_state, messages, replace(response, content=truncated_text),
+                        allow_continuation=keep_text,
+                    ):
                         budget.output_recovery_pending = True
+                        if analysis is None and not escalated:
+                            text = prefix
+                            yield LoopEvent(type="text_reset", text=prefix)
                         continue
-                    finish_reason = "max_tokens"
-                    break
-                if not blocks:
-                    finish_reason = "analysis_not_finished"
-                    break
+                elif keep_text:
+                    messages.append({"role": "assistant", "content": truncated_text})
+                finish_reason = stop_reason
+                break
 
-            if response.stop_reason == "max_tokens" and self.recovery is not None:
-                escalated = self.recovery_state.has_escalated
-                continuing = self.recovery.handle_max_tokens(
-                    self.recovery_state, messages, response,
-                )
-                if continuing:
-                    budget.output_recovery_pending = True
-                    if not escalated:
-                        text = prefix
-                        yield LoopEvent(type="text_reset", text=prefix)
-                    continue
-                # 恢复管理器已追加最后一次截断响应。
-            else:
-                messages.append({"role": "assistant", "content": blocks
-                                 if analysis is not None else response.content})
-
+            blocks = response.tool_use_blocks if stop_reason == "tool_use" else []
+            if analysis is not None and not blocks:
+                finish_reason = "analysis_not_finished"
+                break
+            messages.append({"role": "assistant", "content": response.content if analysis is None else blocks})
             if not blocks:
-                if not response.text.strip() or response.stop_reason in ("max_tokens", "tool_use"):
-                    finish_reason = response.stop_reason if response.stop_reason != "end_turn" else "empty_response"
+                if stop_reason == "tool_use" or not response.text.strip():
+                    finish_reason = "empty_response" if stop_reason == "end_turn" else stop_reason
                     break
-                await self.emit(EventType.STOP, stop_reason=response.stop_reason, response=response)
-                yield LoopEvent(type="done", text=text, data={"stop_reason": response.stop_reason,
-                                                               "delivery_status": "answered"})
+                await self.emit(EventType.STOP, stop_reason=stop_reason, response=response)
+                yield LoopEvent(type="done", text=text, data={"stop_reason": stop_reason, "delivery_status": "answered"})
                 return
 
             analysis_batch = analysis.start_batch(blocks) if analysis is not None else None

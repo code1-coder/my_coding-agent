@@ -1642,6 +1642,41 @@ async def test_runtime_recovers_output_limit_without_replaying_tools(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_runtime_reports_output_limit_in_final_iteration(tmp_path, stream):
+    (tmp_path / "note.txt").write_text("已核实的内容", encoding="utf-8")
+    truncated = tool_response("write_file", {"path": "draft.txt"}, "unfinished")
+    truncated.stop_reason = "max_tokens"
+    truncated.content.insert(0, {"type": "text", "text": "未写完的说明"})
+
+    def respond(messages, tools, system):
+        if tools == []:
+            assert "已核实的内容" in str(messages)
+            assert "unfinished" not in str(messages)
+            return text_response("已读取 note.txt，说明尚未完成。")
+        if len(provider.calls) == 1:
+            return tool_response("read_file", {"path": "note.txt"})
+        return truncated
+
+    provider = ScriptedProvider(handler=respond)
+    cfg = Config(workdir=str(tmp_path), max_iterations=2)
+    async with AgentRuntime(cfg, provider=provider) as runtime:
+        events = await collect(runtime, "检查文件", stream=stream)
+        assert "unfinished" not in str(runtime.messages)
+
+    done = events[-1]
+    assert (done.type, done.data["stop_reason"], done.data["delivery_status"]) == ("done", "max_tokens", "partial")
+    assert done.data["final_answer_generated"] is True
+    assert "模型输出达到长度上限" in done.text
+    assert "已读取 note.txt，说明尚未完成。" in done.text
+    assert [event.tool_name for event in events if event.type == "tool_start"] == ["read_file"]
+    assert not (tmp_path / "draft.txt").exists()
+    budget = done.data["budget"]
+    assert (budget["iterations_used"], budget["tool_batches"]) == (2, 1)
+    assert budget["model_requests"]["counts"]["output_recovery"] == 0
+
+
+@pytest.mark.asyncio
 async def test_subagent_uses_real_registry_permissions_and_isolated_history(tmp_path):
     def handle(messages, tools, system):
         if "不要进一步委托" not in system:
