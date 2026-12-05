@@ -201,9 +201,14 @@ async def test_analysis_checks_cited_source_without_model_reread(tmp_path, phase
                 return tool_response("read_file", read_args, "read")
             case 2:
                 state = json.loads(messages[-1]["content"][-1]["content"].rsplit("\n", 1)[1])
+                assert state["pending_dimensions"] == ["role"]
+                assert state["ready_to_finish"] is False
                 return tool_response("analysis_checkpoint", {"action": "record", "dimension": "role",
                                      "finding": finding, "evidence_ids": list(state["evidence"])}, "record")
             case 3:
+                state = json.loads(messages[-1]["content"][-1]["content"].rsplit("\n", 1)[1])
+                assert state["pending_dimensions"] == []
+                assert state["ready_to_finish"] is True
                 if phase == "resume":
                     change_source()
                     return ConnectionError("断开")
@@ -213,6 +218,8 @@ async def test_analysis_checks_cited_source_without_model_reread(tmp_path, phase
                 assert finding not in state["checks"]
                 assert "待复核" in state["checks"]
                 assert not state["evidence"]
+                assert state["pending_dimensions"] == ["role"]
+                assert state["ready_to_finish"] is False
         return text_response()
 
     def change_source():
@@ -473,7 +480,12 @@ async def test_analysis_can_record_blocker_after_three_failures_in_one_batch(tmp
     ])
     async with AgentRuntime(Config(workdir=str(tmp_path)), provider=provider) as runtime:
         events = await collect(runtime, "只检查入口", analysis=True, analysis_dimensions=["usage"])
+    close_request = provider.calls[-1]["messages"][-1]["content"][-1]["content"]
+    state = json.loads(close_request.rsplit("\n", 1)[1])
+    assert state["pending_dimensions"] == []
+    assert state["ready_to_finish"] is True
     assert events[-1].data["stop_reason"] == "analysis_finished"
+    assert events[-1].data["analysis_status"] == "partial"
     assert "三个候选入口均不存在" in events[-1].text
 
 
@@ -1339,6 +1351,41 @@ async def test_runtime_tracks_cross_turn_reuse_without_stopping_new_requests(tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_question_uses_current_evidence_and_budget_in_the_same_model_request(tmp_path, stream):
+    (tmp_path / "memory_path.py").write_text('DIRECTORY = ".memory"\n', encoding="utf-8")
+    (tmp_path / "memory_runtime.py").write_text("load_before_reply(); extract_after_reply()\n", encoding="utf-8")
+
+    def respond(messages, tools, system):
+        assert "已有信息足以回答当前问题时直接作答" in system
+        assert "会改变结论" in system
+        if 'DIRECTORY = ".memory"' not in str(messages):
+            assert "本次请求后剩余主循环轮次 2" in system
+            return tool_response("read_file", {"path": "memory_path.py"}, "path")
+        if "extract_after_reply()" not in str(messages):
+            assert "本次请求后剩余主循环轮次 1" in system
+            return tool_response("read_file", {"path": "memory_runtime.py"}, "lifecycle")
+        assert "本次请求后剩余主循环轮次 0" in system
+        assert "已回填工具批次 2" in system
+        return text_response("记忆存于 .memory，回复前读取，回复后提取。")
+
+    provider = ScriptedProvider(handler=respond)
+    cfg = Config(workdir=str(tmp_path), max_iterations=3)
+    async with AgentRuntime(cfg, provider=provider) as runtime:
+        events = await collect(runtime, "跨会话记忆存在哪里、何时读写？", stream=stream)
+        assert "本次请求后剩余主循环轮次" not in str(runtime.messages)
+
+    done = events[-1]
+    assert done.data["delivery_status"] == "answered"
+    assert done.text == "记忆存于 .memory，回复前读取，回复后提取。"
+    assert [event.data["input"]["path"] for event in events if event.type == "tool_start"] == [
+        "memory_path.py", "memory_runtime.py",
+    ]
+    requests = done.data["budget"]["model_requests"]["counts"]
+    assert (requests["main"], requests["final_answer"]) == (3, 0)
+
+
+@pytest.mark.asyncio
 async def test_runtime_stops_after_three_read_only_rounds_without_new_evidence(tmp_path):
     (tmp_path / "note.txt").write_text("稳定证据", encoding="utf-8")
 
@@ -1348,6 +1395,8 @@ async def test_runtime_stops_after_three_read_only_rounds_without_new_evidence(t
         call_number = sum(1 for message in messages if message.get("role") == "assistant"
                           for block in message.get("content", [])
                           if isinstance(block, dict) and block.get("type") == "tool_use")
+        if call_number >= 2:
+            assert f"连续复用读取批次 {call_number - 1}" in system
         return tool_response("read_file", {"path": "note.txt"}, f"repeat-{call_number}")
 
     provider = ScriptedProvider(handler=handle)

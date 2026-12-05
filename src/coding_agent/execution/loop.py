@@ -593,13 +593,23 @@ class AgentLoop:
             "output_recovery" if budget.output_recovery_pending else "main"
         )
         analysis = self.progress.analysis
+        system_prompt = self.system_prompt
+        if not final_only:
+            # 动态状态仅包含本轮计数。原问题与工具证据沿现有消息传递，续接历史不重复写入提示。
+            remaining = max(0, self.max_iterations - budget.iterations_used)
+            system_prompt += (
+                f"\n\n本轮执行状态：本次请求后剩余主循环轮次 {remaining}，"
+                f"已回填工具批次 {budget.tool_batches}。"
+            )
+            if self.progress.no_progress_read_rounds:
+                system_prompt += f"连续复用读取批次 {self.progress.no_progress_read_rounds}，未获得新的读取结果。"
         request = ModelRequest(
             messages, stream=stream, phase=phase, turn_id=self.progress.turn_id, turn_budget=budget,
             recovery=self.recovery, recovery_state=self.recovery_state,
             select_provider=self.provider_for_model or (lambda _: self.provider),
             list_tools=self.registry.list_tools, emit=self.emit,
             include_analysis_view=analysis.attach_view if analysis is not None else None,
-            system_prompt=self.system_prompt, max_tokens=self.max_tokens,
+            system_prompt=system_prompt, max_tokens=self.max_tokens,
             max_attempts=1 if final_only else self.model_max_attempts, resuming_request=self.resuming_request,
             model_timeout=self.model_timeout, model_connect_timeout=self.model_connect_timeout,
             model_idle_timeout=self.model_idle_timeout, progress_interval=self.progress_interval,

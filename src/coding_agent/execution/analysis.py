@@ -75,6 +75,10 @@ class AnalysisProgress:
     finished: bool = False
     versions: dict[str, str] = field(default_factory=dict)
 
+    @property
+    def pending_dimensions(self) -> list[str]:
+        return [item for item in self.dimensions if item not in self.findings]
+
     def register(self, registry: ToolRegistry) -> None:
         registry.register(
             name=_ANALYSIS_CHECKPOINT,
@@ -86,7 +90,7 @@ class AnalysisProgress:
     async def checkpoint(self, action: str, dimension: str = "", finding: str = "", evidence_ids: list[str] | None = None,
                          blocked: bool = False) -> str:
         if action == "finish":
-            if not all(item in self.findings for item in self.dimensions):
+            if self.pending_dimensions:
                 raise ValueError("还有未记录的分析维度；无证据时请说明具体阻塞。")
             self.finished = True
             return "已关闭分析工具阶段。"
@@ -130,7 +134,9 @@ class AnalysisProgress:
         return "\n".join(f"- {self.describe(item, pending_review=pending_review)}" for item in self.dimensions)
 
     def view(self) -> str:
+        pending = self.pending_dimensions
         return json.dumps({"goal": self.goal, "required_dimensions": self.dimensions, "checks": self.summary(),
+                           "pending_dimensions": pending, "ready_to_finish": not pending,
                            "evidence": {ref: item.label for ref, item in self.evidence.items()},
                            "reading_batches_left": _ANALYSIS_BATCHES - self.batches}, ensure_ascii=False)
 
@@ -227,7 +233,7 @@ class AnalysisProgress:
 
     def progress_event(self, turn_id: str) -> LoopEvent:
         next_step = ("请说明缺口或补查未确认的维度。"
-                     if len(self.findings) < len(self.dimensions) else "各维度均已记录，等待收尾。")
+                     if self.pending_dimensions else "各维度均已记录，等待收尾。")
         return LoopEvent(type="analysis_progress", text=self.summary() + "\n" + next_step, data={
             "turn_id": turn_id, "revision": self.revision,
             "remaining_batches": _ANALYSIS_BATCHES - self.batches,

@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 PROMPT_SECTIONS: dict[str, str] = {
-    "identity": "You are a coding agent. Use tools to solve tasks and report the result.",
+    "identity": "You are a coding agent. Answer questions and carry out requested tasks.",
 }
 
 # ---------------------------------------------------------------------------
@@ -69,12 +69,6 @@ def assemble_system_prompt(context: dict[str, Any]) -> str:
         "If blocked or interrupted by a limit, explain what was done and what remains; never claim unverified success. "
         "Fix incorrect source code before verification; passing tests alone does not prove the real behavior works."
     )
-    sections.append(
-        "For requests to explain code without changing it, locate definitions, callers and lifecycle using static "
-        "inspection. Summarize each finding with evidence. Stop once the requested responsibilities, call chain, "
-        "usage and limits are covered; do not edit or run tests by default. Only run a targeted check if it is "
-        "necessary and authorized to resolve a specific runtime question."
-    )
     if context.get("analysis"):
         sections.append(
             "当前为静态分析模式。分析状态中的 required_dimensions 是本轮必查范围："
@@ -84,8 +78,18 @@ def assemble_system_prompt(context: dict[str, Any]) -> str:
             "搜索和提纲用于定位，确认结论时请引用 read_file 返回的源码证据 ID。"
             "根据请求附带的证据 ID，单独调用 analysis_checkpoint(action=record, dimension, finding, evidence_ids) "
             "提交用户语言的阶段结论。无法确认时传 blocked=true 并说明缺少的证据或下一步。"
-            "每个所需维度都有记录后，单独调用 analysis_checkpoint(action=finish)。"
+            "优先补查 pending_dimensions 中尚未记录或需要重新确认的项。"
+            "ready_to_finish 为 true 时可单独调用 analysis_checkpoint(action=finish)，有阻塞的维度仍会部分交付。"
             "不要用普通正文提前结束；运行时从检查点交付最终答复。"
+        )
+    else:
+        sections.append(
+            "问答按用户实际提出的问题判断范围，已有信息足以回答当前问题时直接作答。"
+            "根据当前请求与已返回的工具结果识别待确认项。继续查证前，先判断缺口是否会改变结论，"
+            "再按剩余轮次选择最相关的读取。已有适用证据时优先复用。"
+            "解释项目代码时引用相关源码。仅要求解释时，默认只做静态检查。"
+            "仅在回答具体运行时问题确有必要且获授权时运行定向检查。"
+            "遇到证据不足且无法继续查证时，说明已知结论和具体缺口。"
         )
 
     # 动态：工具
