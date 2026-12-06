@@ -94,6 +94,161 @@ async def collect(runtime, prompt="开始", **kwargs):
     return [event async for event in runtime.run_turn(prompt, **kwargs)]
 
 
+@pytest.mark.asyncio
+async def test_turn_timeout_preserves_completed_tool_and_cancels_approval(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "inside.txt").write_text("已核对的证据", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("不可提前读取", encoding="utf-8")
+    approval_started = asyncio.Event()
+    approval_ended = asyncio.Event()
+    summary_cancelled = asyncio.Event()
+
+    async def approve(*_):
+        approval_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            approval_ended.set()
+
+    class Provider(ScriptedProvider):
+        async def create_message(self, messages, tools=None, **options):
+            if tools == []:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    summary_cancelled.set()
+            if tools:
+                await asyncio.sleep(0.05)
+            return await super().create_message(messages, tools=tools, **options)
+
+    provider = Provider([
+        tool_response("read_file", {"path": "inside.txt"}, "inside"),
+        tool_response("read_file", {"path": str(outside)}, "outside"),
+        text_response("下一轮可用"),
+    ])
+    cfg = Config(workdir=str(workspace), turn_timeout=0.8)
+    async with AgentRuntime(cfg, provider=provider, approval_handler=approve) as runtime:
+        events = await asyncio.wait_for(collect(runtime), 3)
+        assert approval_started.is_set() and approval_ended.is_set()
+        assert summary_cancelled.is_set()
+        done = events[-1]
+        assert (done.type, done.data["stop_reason"], done.data["delivery_status"]) == ("done", "turn_timeout", "partial")
+        budget = done.data["budget"]
+        assert budget["tool_results"]["succeeded"] == 1
+        assert budget["tool_batches"] == 2
+        assert budget["model_requests"]["counts"]["final_answer"] == 1
+        assert budget["time_limit_seconds"] == 0.8
+        assert budget["time_remaining_seconds"] == 0
+        assert "剩余事项未确认" in done.text
+        assert "本轮执行剩余时间" in provider.calls[1]["system"]
+        results = {event.tool_id: event for event in events if event.type == "tool_done"}
+        assert "已核对的证据" in results["inside"].tool_output
+        assert results["outside"].data["is_error"]
+        assert results["outside"].data["execution"]["failure_stage"] == "cancelled_before_start"
+        assert "不可提前读取" not in str(runtime.messages)
+        assert (await collect(runtime))[-1].text == "下一轮可用"
+
+
+@pytest.mark.asyncio
+async def test_turn_deadline_does_not_cancel_event_consumer(tmp_path):
+    provider = ScriptedProvider([text_response()])
+    cfg = Config(workdir=str(tmp_path), turn_timeout=0.15)
+    async with AgentRuntime(cfg, provider=provider) as runtime:
+        async with aclosing(runtime.run_turn("开始")) as events:
+            assert (await anext(events)).type == "text_delta"
+            await asyncio.sleep(0.2)
+            tail = [event async for event in events]
+
+    assert tail[-1].data["stop_reason"] == "turn_timeout"
+    assert tail[-1].data["delivery_status"] == "partial"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_turn_timeout_cancels_provider_and_uses_reserved_time_to_summarize(tmp_path, stream):
+    main_ended = asyncio.Event()
+
+    class Provider(ScriptedProvider):
+        async def create_message(self, messages, tools=None, **options):
+            if tools:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    main_ended.set()
+            if tools == []:
+                assert main_ended.is_set()
+            return await super().create_message(messages, tools=tools, **options)
+
+    cfg = Config(workdir=str(tmp_path), turn_timeout=0.6, model_timeout=2)
+    async with AgentRuntime(cfg, provider=Provider([text_response("仍需继续核对")])) as runtime:
+        events = await asyncio.wait_for(collect(runtime, stream=stream), 3)
+
+    done = events[-1]
+    assert (done.type, done.data["stop_reason"], done.data["delivery_status"]) == ("done", "turn_timeout", "partial")
+    assert done.data["final_answer_generated"] is True
+    assert "仍需继续核对" in done.text
+    assert not any(event.type == "error" or "recovery_id" in event.data for event in events)
+
+
+@pytest.mark.asyncio
+async def test_model_and_running_tool_share_work_deadline(tmp_path):
+    active_tool_cancelled = asyncio.Event()
+
+    class Provider(ScriptedProvider):
+        async def create_message(self, messages, tools=None, **options):
+            if tools:
+                await asyncio.sleep(0.35)
+            return await super().create_message(messages, tools=tools, **options)
+
+    provider = Provider([tool_response("inspect_test_data", {}), text_response("已有进度待核对")])
+    cfg = Config(workdir=str(tmp_path), turn_timeout=0.75)
+    async with AgentRuntime(cfg, provider=provider) as runtime:
+        @runtime.registry.register(name="inspect_test_data")
+        async def inspect_test_data() -> str:
+            try:
+                await asyncio.sleep(0.4)
+                return "已检查"
+            except asyncio.CancelledError:
+                active_tool_cancelled.set()
+                raise
+
+        events = await asyncio.wait_for(collect(runtime), 3)
+
+    assert active_tool_cancelled.is_set()
+    assert events[-1].data["stop_reason"] == "turn_timeout"
+    assert events[-1].data["budget"]["tool_results"]["termination_unconfirmed"] == 1
+    result = next(event for event in events if event.type == "tool_done")
+    assert result.data["execution"]["termination_confirmed"] is False
+    assert "终止状态未确认" in events[-1].text
+
+
+@pytest.mark.asyncio
+async def test_memory_timeout_preserves_delivered_answer(tmp_path):
+    memory_cancelled = asyncio.Event()
+
+    class Provider(ScriptedProvider):
+        async def create_message(self, messages, tools=None, **options):
+            if tools is None:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    memory_cancelled.set()
+            return await super().create_message(messages, tools=tools, **options)
+
+    cfg = Config(workdir=str(tmp_path), turn_timeout=0.6)
+    async with AgentRuntime(cfg, provider=Provider([text_response("答复完成")])) as runtime:
+        events = await asyncio.wait_for(collect(runtime), 3)
+        assert not runtime.workspace_lock.locked()
+
+    assert memory_cancelled.is_set()
+    assert any(event.type == "warning" and "记忆维护结果未确认" in event.text for event in events)
+    done = events[-1]
+    assert (done.text, done.data["delivery_status"]) == ("答复完成", "answered")
+    assert done.data["maintenance_stop_reason"] == "turn_timeout"
+
+
 def single_role_analysis_provider():
     """模型尝试缩成职责一维，之后只提交一条有真实源码支撑的结论。"""
     def respond(messages, tools, system):
@@ -112,6 +267,30 @@ def single_role_analysis_provider():
 
     provider = ScriptedProvider(handler=respond)
     return provider
+
+
+@pytest.mark.asyncio
+async def test_analysis_timeout_marks_findings_pending_when_stop_hook_does_not_finish(tmp_path):
+    (tmp_path / "entry.py").write_text("def start(): pass\n", encoding="utf-8")
+    stop_cancelled = asyncio.Event()
+    bus = EventBus()
+
+    async def slow_stop(_):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stop_cancelled.set()
+
+    bus.subscribe(EventType.STOP, slow_stop)
+    cfg = Config(workdir=str(tmp_path), turn_timeout=0.8)
+    async with AgentRuntime(cfg, provider=single_role_analysis_provider(), event_bus=bus) as runtime:
+        events = await asyncio.wait_for(collect(runtime, analysis=True), 3)
+
+    assert stop_cancelled.is_set()
+    assert events[-1].data["analysis_status"] == "partial"
+    assert events[-1].data["stop_reason"] == "turn_timeout"
+    assert "职责（待复核）：提供入口函数" in events[-1].text
+    assert "分析完成" not in events[-1].text
 
 
 @pytest.mark.asyncio
@@ -2136,6 +2315,7 @@ async def test_runtime_keeps_persisted_output_reference_after_micro_compaction(t
     {"max_iterations": False}, {"team_idle_timeout": -1}, {"mcp_servers": "docs"},
     {"model_timeout": 0}, {"model_idle_timeout": 0}, {"model_connect_timeout": float("inf")},
     {"final_answer_timeout": float("nan")}, {"maintenance_timeout": float("inf")},
+    {"turn_timeout": 0}, {"turn_timeout": float("inf")},
     {"progress_interval": float("nan")}, {"model_timeout": True},
     {"model_max_attempts": True}, {"model_max_attempts": 0}, {"model_max_attempts": 21},
 ])

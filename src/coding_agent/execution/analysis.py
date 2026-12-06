@@ -326,7 +326,7 @@ class AnalysisProgress:
 
     def report(self, reason: str) -> tuple[str, bool]:
         """调用方完成复核后，按剩余的有效证据生成交付。"""
-        complete = self.finished and all(
+        complete = reason != "turn_timeout" and self.finished and all(
             item in self.findings and self.findings[item][0] == "supported"
             for item in self.dimensions
         )
@@ -338,6 +338,7 @@ class AnalysisProgress:
             "analysis_stalled_controls": "连续请求无效或未更新检查点，已停止检查。",
             "max_tokens": "模型输出达到长度上限，无法继续检查。",
             "max_iterations": "已达本轮迭代上限。",
+            "turn_timeout": "本轮取证时间已用尽。",
             "repeated_tool_failure": "工具连续失败，已停止检查。",
             "no_progress": "未获取新的读取证据。",
         }[reason]

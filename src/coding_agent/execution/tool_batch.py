@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from coding_agent.tools.base import ToolResult, tool_result
+from coding_agent.tools.base import ToolResult
 from coding_agent.tools.shell import _current_shell_output
 
 from .events import LoopEvent
@@ -56,6 +56,7 @@ class ToolBatch:
     ) -> None:
         self.execution_ids = [uuid.uuid4().hex for _ in blocks]
         self.results: dict[str, tuple[LoopEvent, str | None]] = {}
+        self.interrupted_results: list[LoopEvent] = []
         self._messages = messages
         self._blocks = blocks
         self._execute_one = execute_one
@@ -161,6 +162,9 @@ class ToolBatch:
                 self._shell_executions._active.pop(execution_id, None)
         if output_wait is not None:
             output_wait.cancel()
+        # 仍在审批中的调用尚未分发，取消后可确认它没有启动。
+        awaiting_approval = {task for task in tasks if not task.done() and self._waiting_for_approval
+                             and self._waiting_for_approval(task)}
         for execution_id, task in zip(self.execution_ids, tasks):
             shell = self._shells.get(execution_id)
             # 单条停止已经触发清理时，整轮停止只等待其结果。
@@ -173,6 +177,14 @@ class ToolBatch:
         for index, (block, execution_id) in enumerate(zip(self._blocks, self.execution_ids)):
             outcome = outcomes[index] if index < len(outcomes) else None
             result = outcome[0] if isinstance(outcome, tuple) else self._cancelled_results.get(execution_id)
-            results.append(result.to_dict() if result is not None else
-                           tool_result(block["id"], error="本轮请求已中断，工具结果不可用。"))
+            if result is None:
+                if index < len(tasks) and tasks[index] not in awaiting_approval:
+                    result = ToolResult(block["id"], error="本轮请求已中断，工具结束状态未确认。",
+                                        execution={"termination_confirmed": False, "failure_stage": "cleanup"})
+                else:
+                    result = ToolResult(block["id"], error="本轮请求已中断，工具未启动。",
+                                        execution={"cancelled": True, "failure_stage": "cancelled_before_start"})
+            results.append(result.to_dict())
+            if execution_id not in self.results:
+                self.interrupted_results.append(self._done_event(index, result, None))
         self._messages.append({"role": "user", "content": results})

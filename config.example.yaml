@@ -21,6 +21,7 @@ model_idle_timeout: 120
 # 单次逻辑模型请求的总尝试数，含首次；1 表示不自动重试。
 model_max_attempts: 5
 final_answer_timeout: 30
+turn_timeout: 1800       # 本次执行的总时间预算（秒），含工具、审批等待与收尾
 maintenance_timeout: 30
 progress_interval: 10
 

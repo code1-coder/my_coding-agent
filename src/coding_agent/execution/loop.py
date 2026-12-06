@@ -33,7 +33,7 @@ import hashlib
 import json
 import logging
 import uuid
-from collections.abc import Iterable
+from collections.abc import Coroutine, Iterable
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -61,7 +61,7 @@ from .analysis import (
 from .events import LoopEvent
 from .model_request import ModelRequest
 from .tool_batch import ShellExecutions, ToolBatch, _ShellExecution
-from .turn_budget import RequestPhase, ToolCounts, TurnBudget, maintenance_budget
+from .turn_budget import RequestPhase, ToolCounts, TurnBudget, TurnTimeExpired, maintenance_budget
 
 logger = logging.getLogger(__name__)
 _MAX_NO_PROGRESS_READ_ROUNDS = 3
@@ -144,31 +144,75 @@ class AgentLoop:
         analysis: AnalysisProgress | None = None, budget: TurnBudget | None = None,
     ) -> AsyncIterator[LoopEvent]:
         """执行本轮循环，并在取消或中断时修复尚未配对的工具结果。"""
+        self.progress = resume or TurnProgress(
+            RecoveryState(current_model=self.provider.model_id), analysis=analysis, budget=budget or TurnBudget(),
+        )
+        budget = self.progress.budget
+        deadline = budget.deadline
+        self.request_failure: RecoverableModelRequestError | None = None
+        self.resuming_request = resume is not None
+        self.recovery_state = self.progress.recovery
+        self._active_batch: ToolBatch | None = None
+        rendered = ""
         try:
-            async with aclosing(self._run_impl(messages, stream=stream, resume=resume,
-                                               analysis=analysis, budget=budget)) as events:
-                async for event in events:
+            async with aclosing(self._run_impl(messages, stream=stream, resuming=resume is not None)) as events:
+                while (event := await (deadline.advance(events) if deadline else anext(events, None))) is not None:
+                    if event.type == "text_delta":
+                        rendered += event.text
+                    elif event.type == "text_reset":
+                        rendered = event.text
                     if event.type == "done":
-                        event.data["budget"] = self.progress.budget.snapshot(self.max_iterations)
+                        delta = event.data.pop("_delivery_delta", "")
+                        if delta:
+                            yield LoopEvent(type="text_delta", text=delta)
+                        event.data["budget"] = budget.snapshot(self.max_iterations)
                     yield event
+                    if event.type in ("done", "error"):
+                        return
+        except TurnTimeExpired:
+            self._pair_interrupted_tools(messages)
+            batch = self._active_batch
+            if batch is not None:
+                for event in batch.interrupted_results:
+                    self._record_tool_result(event)
+                    yield event
+            assert deadline is not None
+            if not deadline.finalizing and deadline.remaining():
+                # 工作阶段到期后使用预留时间收尾，此时原工具批次已关闭。
+                deadline.begin_finalization()
+                async with aclosing(self._finish_without_answer(messages, rendered, "turn_timeout")) as events:
+                    try:
+                        while (event := await deadline.advance(events)) is not None:
+                            if event.type == "done":
+                                delta = event.data.pop("_delivery_delta", "")
+                                if delta:
+                                    yield LoopEvent(type="text_delta", text=delta)
+                                event.data["budget"] = budget.snapshot(self.max_iterations)
+                            yield event
+                            if event.type == "done":
+                                return
+                    except TurnTimeExpired:
+                        pass  # 收尾超时后直接用本地记录交付。
+            async for event in self.timeout_events(messages, budget, self.progress.analysis, rendered):
+                yield event
         finally:
-            if messages and messages[-1].get("role") == "assistant":
-                content = messages[-1].get("content", [])
-                pending = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"] if isinstance(content, list) else []
-                if pending:
-                    messages.append({"role": "user", "content": [
-                        tool_result(block["id"], error="本轮请求已中断，工具结果不可用。")
-                        for block in pending
-                    ]})
+            self._pair_interrupted_tools(messages)
+
+    @staticmethod
+    def _pair_interrupted_tools(messages: list[dict[str, Any]]) -> None:
+        if not messages or messages[-1].get("role") != "assistant":
+            return
+        content = messages[-1].get("content", [])
+        if not isinstance(content, list):
+            return
+        pending = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
+        if pending:
+            messages.append({"role": "user", "content": [
+                tool_result(block["id"], error="本轮请求已中断，工具结果不可用。") for block in pending
+            ]})
 
     async def _run_impl(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        stream: bool = True,
-        resume: TurnProgress | None = None,
-        analysis: AnalysisProgress | None = None,
-        budget: TurnBudget | None = None,
+        self, messages: list[dict[str, Any]], *, stream: bool, resuming: bool,
     ) -> AsyncIterator[LoopEvent]:
         """执行智能体循环。
 
@@ -183,19 +227,14 @@ class AgentLoop:
         一次主循环迭代处理一次逻辑模型请求，可执行一批工具并按调用顺序写回结果。
         工具回填或输出恢复可触发下一次迭代；达到上限时，独立的收尾请求不计入主循环。
         """
-        self.progress = progress = resume or TurnProgress(
-            RecoveryState(current_model=self.provider.model_id), analysis=analysis, budget=budget or TurnBudget(),
-        )
+        progress = self.progress
         budget = progress.budget
         analysis = progress.analysis
         if analysis is not None:
             analysis.register(self.registry)
-        self.request_failure: RecoverableModelRequestError | None = None
-        self.resuming_request = resume is not None
-        self.recovery_state = progress.recovery
-        if analysis is not None and resume is not None:
+        if analysis is not None and resuming:
             async with aclosing(self.wait_events(
-                analysis.revalidate(self._prepare_analysis_source_check), "复核分析证据",
+                partial(analysis.revalidate, self._prepare_analysis_source_check), "复核分析证据",
             )) as events:
                 async for event in events:
                     yield event
@@ -212,13 +251,13 @@ class AgentLoop:
                 ), data={"iterations_used": iteration, "iteration_limit": self.max_iterations,
                          "iterations_remaining": remaining})
             budget.iterations_used = iteration + 1
-            if self.compaction is not None and resume is None:
+            if self.compaction is not None and not resuming:
                 async with aclosing(self.wait_events(
-                    self.compaction.run(messages), "整理工具输出和压缩上下文", budget=budget,
+                    partial(self.compaction.run, messages), "整理工具输出和压缩上下文", budget=budget,
                 )) as events:
                     async for event in events:
                         yield event
-            resume = None
+            resuming = False
             response = None
             prefix = text
             try:
@@ -288,6 +327,8 @@ class AgentLoop:
                 if stop_reason == "tool_use" or not response.text.strip():
                     finish_reason = "empty_response" if stop_reason == "end_turn" else stop_reason
                     break
+                if budget.deadline is not None:
+                    budget.deadline.begin_finalization()
                 await self.emit(EventType.STOP, stop_reason=stop_reason, response=response)
                 yield LoopEvent(type="done", text=text, data={"stop_reason": stop_reason, "delivery_status": "answered"})
                 return
@@ -302,25 +343,13 @@ class AgentLoop:
                 shell_output=self.shell_output, shell_executions=self.shell_executions,
                 waiting_for_approval=self.permissions.is_waiting_for_approval if self.permissions else None,
             )
+            self._active_batch = batch
             async with aclosing(batch.events()) as events:
                 async for event in events:
                     if event.type == "tool_done":
-                        execution = event.data.get("execution") or {}
-                        if execution.get("termination_confirmed") is False and execution.get("failure_stage") in (
-                            "cleanup", "supervision",
-                        ):
-                            progress.uncertain_tools = True
-                            result_status = "termination_unconfirmed"
-                        else:
-                            result_status = "failed" if event.data.get("is_error") else "succeeded"
-                        name = event.tool_name if event.tool_name in self.registry else "未注册工具"
-                        budget.record_tool(name[:80], event.data["execution_id"], result_status)
-                        arguments = event.data.get("input")
-                        target = arguments.get("path", "") if isinstance(arguments, dict) else ""
-                        target = target if isinstance(target, str) else ""
-                        outcome = (event.tool_name, target, bool(event.data.get("is_error")))
-                        tool_outcomes[outcome] = tool_outcomes.get(outcome, 0) + 1
+                        self._record_tool_result(event)
                     yield event
+            self._active_batch = None
             if analysis is not None and analysis_batch is not None:
                 if analysis.record_batch_results(analysis_batch, blocks, messages[-1]["content"], batch.execution_ids):
                     yield analysis.progress_event(progress.turn_id)
@@ -352,9 +381,27 @@ class AgentLoop:
             # 先尊重最后一轮已经得出的结束原因，只有自然耗尽才报告轮次上限。
             finish_reason = "max_iterations"
 
+        if budget.deadline is not None:
+            budget.deadline.begin_finalization()
         async with aclosing(self._finish_without_answer(messages, text, finish_reason, failure=failure_details)) as events:
             async for event in events:
                 yield event
+
+    def _record_tool_result(self, event: LoopEvent) -> None:
+        progress = self.progress
+        execution = event.data.get("execution") or {}
+        if execution.get("termination_confirmed") is False and execution.get("failure_stage") in ("cleanup", "supervision"):
+            progress.uncertain_tools = True
+            result_status = "termination_unconfirmed"
+        else:
+            result_status = "failed" if event.data.get("is_error") else "succeeded"
+        name = event.tool_name if event.tool_name in self.registry else "未注册工具"
+        progress.budget.record_tool(name[:80], event.data["execution_id"], result_status)
+        arguments = event.data.get("input")
+        target = arguments.get("path", "") if isinstance(arguments, dict) else ""
+        target = target if isinstance(target, str) else ""
+        outcome = (event.tool_name, target, bool(event.data.get("is_error")))
+        progress.tool_outcomes[outcome] = progress.tool_outcomes.get(outcome, 0) + 1
 
     @staticmethod
     def _record_tool_failures(
@@ -437,8 +484,8 @@ class AgentLoop:
     async def _finish_analysis(self, messages: list[dict[str, Any]], reason: str) -> AsyncIterator[LoopEvent]:
         analysis = self.progress.analysis
         async with aclosing(self.wait_events(
-            analysis.revalidate(
-                self._prepare_analysis_source_check,
+            partial(
+                analysis.revalidate, self._prepare_analysis_source_check,
                 before_recheck=partial(self.emit, EventType.STOP, stop_reason=reason),
             ), "复核分析证据",
         )) as events:
@@ -446,8 +493,9 @@ class AgentLoop:
                 yield event
         text, complete = analysis.report(reason)
         messages.append({"role": "assistant", "content": [{"type": "text", "text": text}]})
-        yield LoopEvent(type="text_delta", text=text)
+        # 报告生成后与 done 一起交给外层，避免消费者停顿时将同一报告再次判成超时。
         yield LoopEvent(type="done", text=text, data={"stop_reason": reason,
+                                                        "_delivery_delta": text,
                                                         "delivery_status": "answered" if complete else "partial",
                                                         "analysis_status": "complete" if complete else "partial"})
 
@@ -482,6 +530,27 @@ class AgentLoop:
             lines.append("部分工具的停止状态未确认；请先核对工作区或外部状态，不能直接续接。")
         return "\n".join(lines)
 
+    @staticmethod
+    def _local_partial_summary(budget: TurnBudget) -> str:
+        labels = {"succeeded": "成功", "failed": "失败", "termination_unconfirmed": "终止未确认"}
+        evidence = [f"- {ref['tool_name']}：{labels[ref['outcome']]}（{ref['execution_id']}）"
+                    for ref in budget.evidence]
+        return "\n".join([budget.tool_summary() + "。", *evidence, "剩余事项未确认，请核对本轮执行记录。"])
+
+    async def timeout_events(self, messages: list[dict[str, Any]], budget: TurnBudget,
+                             analysis: AnalysisProgress | None = None, rendered: str = "") -> AsyncIterator[LoopEvent]:
+        """时间用尽后只读取进程内记录，避免再等待模型、工具或 Hook。"""
+        delivery = "部分交付：已达到本轮执行总时限。\n\n" + self._local_partial_summary(budget)
+        if analysis is not None:
+            delivery += "\n\n本轮分析检查点：\n" + analysis.summary(pending_review=True)
+        messages.append({"role": "assistant", "content": [{"type": "text", "text": delivery}]})
+        delta = ("\n\n" if rendered else "") + delivery
+        yield LoopEvent(type="text_delta", text=delta)
+        yield LoopEvent(type="done", text=rendered + delta, data={
+            "stop_reason": "turn_timeout", "delivery_status": "partial", "final_answer_generated": False,
+            "budget": budget.snapshot(self.max_iterations), **({"analysis_status": "partial"} if analysis else {}),
+        })
+
     async def _finish_without_answer(self, messages: list[dict[str, Any]], text: str,
                                      reason: str, *,
                                      failure: tuple[str, str, str] | None = None) -> AsyncIterator[LoopEvent]:
@@ -493,6 +562,7 @@ class AgentLoop:
             return
         notices = {
             "max_iterations": "部分交付：已达到本轮执行轮次上限，已停止继续调用工具。整项任务的完成情况仍需核对。",
+            "turn_timeout": "部分交付：本轮已用完继续取证的时间，以下是已有结果。",
             "no_progress": "连续只读调用未产生新证据，已停止重复读取并根据已有结果整理结论。",
             "max_tokens": "模型输出达到长度上限，回答可能不完整。",
             "tool_use": "模型请求使用工具，但未提供有效工具调用。",
@@ -527,10 +597,13 @@ class AgentLoop:
             answer = "本轮未能完成文件检查，已停止继续尝试。请确认当前运行环境与目标路径可访问后重试。"
         else:
             try:
-                async with asyncio.timeout(self.final_answer_timeout), aclosing(
-                    self._model_events(request_messages, False, final_only=True),
-                ) as events:
-                    async for event in events:
+                deadline = asyncio.get_running_loop().time() + self.final_answer_timeout
+                async with aclosing(self._model_events(request_messages, False, final_only=True)) as events:
+                    while True:
+                        async with asyncio.timeout_at(deadline):
+                            event = await anext(events, None)
+                        if event is None:
+                            break
                         if event.type == "done":
                             response = event.response
                             if response.stop_reason == "end_turn" and not response.tool_use_blocks:
@@ -544,20 +617,17 @@ class AgentLoop:
             generated = bool(answer)
         if not answer:
             answer = "未能自动生成本轮结果说明，不能确认任务已完整交付。请核对本轮工具执行记录与工作区改动。"
-            if reason == "max_iterations":
-                budget = self.progress.budget
-                labels = {"succeeded": "成功", "failed": "失败", "termination_unconfirmed": "终止未确认"}
-                evidence = [f"- {ref['tool_name']}：{labels[ref['outcome']]}（{ref['execution_id']}）"
-                            for ref in budget.evidence]
-                answer = "\n".join([budget.tool_summary() + "。", *evidence, answer, "剩余事项未确认。"])
+            if reason in ("max_iterations", "turn_timeout"):
+                answer = self._local_partial_summary(self.progress.budget) + "\n" + answer
         delivery = "\n\n".join(part for part in (notice, answer) if part)
+        if reason == "turn_timeout" and self.progress.uncertain_tools:
+            delivery += "\n\n部分工具的终止状态未确认，请先核对工作区或外部状态。"
+        await self.emit(EventType.STOP, stop_reason=reason)
         messages.append({"role": "assistant", "content": [{"type": "text", "text": delivery}]})
         rendered = ("\n\n" if text else "") + delivery
-        yield LoopEvent(type="text_delta", text=rendered)
-        await self.emit(EventType.STOP, stop_reason=reason)
         yield LoopEvent(type="done", text=text + rendered,
                         data={"stop_reason": reason, "delivery_status": "partial",
-                              "final_answer_generated": generated})
+                              "final_answer_generated": generated, "_delivery_delta": rendered})
 
     async def emit(self, event_type: EventType, **data: Any) -> Any:
         """用同一会话上下文分发事件，使内置 Hook 和自定义 Hook 实际生效。"""
@@ -565,12 +635,13 @@ class AgentLoop:
             event_type, data={"agent": self.agent_name, **data}, context=self.event_context,
         ))
 
-    async def wait_events(self, operation, phase: str, *, budget: TurnBudget | None = None) -> AsyncIterator[LoopEvent]:
+    async def wait_events(self, operation: Callable[[], Coroutine], phase: str, *,
+                          budget: TurnBudget | None = None) -> AsyncIterator[LoopEvent]:
         """等待异步阶段时定期报告状态，关闭生成器时回收操作。"""
         # 在创建子任务时传递计量上下文，生成器暂停时调用方不会继承它。
         token = maintenance_budget.set(budget)
         try:
-            task = asyncio.create_task(operation)
+            task = asyncio.create_task(operation())
         finally:
             maintenance_budget.reset(token)
         try:
@@ -601,6 +672,9 @@ class AgentLoop:
                 f"\n\n本轮执行状态：本次请求后剩余主循环轮次 {remaining}，"
                 f"已回填工具批次 {budget.tool_batches}。"
             )
+            if budget.deadline is not None:
+                seconds = budget.deadline.remaining(for_work=True)
+                system_prompt += f"本轮执行剩余时间（取证阶段）约 {seconds:.1f} 秒，优先解决影响交付的关键缺口。"
             if self.progress.no_progress_read_rounds:
                 system_prompt += f"连续复用读取批次 {self.progress.no_progress_read_rounds}，未获得新的读取结果。"
         request = ModelRequest(

@@ -36,7 +36,7 @@ from coding_agent.tools.registry import ToolRegistry
 from .analysis import ANALYSIS_READ_TOOLS, AnalysisProgress, resolve_analysis_dimensions
 from .events import LoopEvent
 from .loop import AgentLoop, ShellExecutions, TurnProgress
-from .turn_budget import TurnBudget, maintenance_budget
+from .turn_budget import TurnBudget, TurnDeadline, TurnTimeExpired, maintenance_budget
 
 
 def build_provider(cfg: Config) -> LLMProvider:
@@ -367,6 +367,8 @@ class AgentRuntime:
         loop = self.make_loop(registry, system="", analysis=analysis is not None,
                               shell_output=shell_output, shell_executions=shell_executions)
         budget = checkpoint.progress.budget if checkpoint else TurnBudget()
+        # 用户主动重试是新的执行时间窗，保留已确认的历史与累计轮次。
+        budget.deadline = deadline = TurnDeadline(self.cfg.turn_timeout, self.cfg.final_answer_timeout)
         relevant = ""
         configuration = self._retry_configuration()
 
@@ -376,9 +378,14 @@ class AgentRuntime:
                 relevant = await self.memory.select_and_load(self.messages)
 
         if analysis is None:
-            async with aclosing(loop.wait_events(load_memory(), "选择和加载记忆", budget=budget)) as events:
-                async for event in events:
+            try:
+                async with aclosing(loop.wait_events(load_memory, "选择和加载记忆", budget=budget)) as events:
+                    while (event := await deadline.advance(events)) is not None:
+                        yield event
+            except TurnTimeExpired:
+                async for event in loop.timeout_events(self.messages, budget):
                     yield event
+                return
         loop.system_prompt = self.system_prompt(registry, relevant, analysis=analysis is not None)
         done = None
         async with aclosing(loop.run(self.messages, stream=stream, analysis=analysis, budget=budget,
@@ -403,10 +410,11 @@ class AgentRuntime:
                     done = event
                 else:
                     yield event
-        if analysis is not None:
+        if analysis is not None or (done is not None and done.data.get("stop_reason") == "turn_timeout"):
             if done is not None:
                 yield done
             return
+        deadline.begin_finalization()
         snapshot = [{"role": "user", "content": prompt}]
         if self.messages and self.messages[-1].get("role") == "assistant":
             snapshot.append(self.messages[-1])
@@ -420,11 +428,16 @@ class AgentRuntime:
                     if saved:
                         await self.memory.consolidate()
 
-            async with aclosing(loop.wait_events(save_memory(), "提取和保存记忆", budget=budget)) as events:
-                async for event in events:
+            async with aclosing(loop.wait_events(save_memory, "提取和保存记忆", budget=budget)) as events:
+                while (event := await deadline.advance(events)) is not None:
                     yield event
             if saved:
                 yield LoopEvent(type="memory_saved", data={"count": saved, "path": str(self.workdir / ".memory")})
+        except TurnTimeExpired:
+            # 答复已通过 STOP Hook，记忆维护超时不改变答复本身的交付状态。
+            if done is not None:
+                done.data["maintenance_stop_reason"] = "turn_timeout"
+            yield LoopEvent(type="warning", text="已达到本轮执行总时限，记忆维护结果未确认。")
         except (OSError, ValueError, TypeError) as exc:
             await self.emit(EventType.ERROR, purpose="memory", error=str(exc))
             yield LoopEvent(type="warning", text=f"[记忆] 写入失败：{exc}")
@@ -442,11 +455,18 @@ class AgentRuntime:
     async def _run_child_result(self, messages: list[dict[str, Any]], system: str, *, agent_name: str,
                                 registry: ToolRegistry, max_iterations: int) -> ChildTurnResult:
         """从统一执行链的终态取得交付状态和文本，保留部分交付信息。"""
-        async with self.workspace_lock:
-            relevant = await self.memory.select_and_load(messages)
+        deadline = TurnDeadline(self.cfg.turn_timeout, self.cfg.final_answer_timeout)
+        try:
+            async with asyncio.timeout_at(deadline.work_deadline) as loading:
+                async with self.workspace_lock:
+                    relevant = await self.memory.select_and_load(messages)
+        except TimeoutError:
+            if not loading.expired():
+                raise
+            return ChildTurnResult("partial", "子任务已用完取证时间，记忆加载尚未完成。")
         loop = self.make_loop(registry, system=self.system_prompt(registry, relevant, system),
                               agent_name=agent_name, max_iterations=max_iterations)
-        async with aclosing(loop.run(messages, stream=False)) as events:
+        async with aclosing(loop.run(messages, stream=False, budget=TurnBudget(deadline=deadline))) as events:
             async for event in events:
                 if event.type == "done":
                     status = "partial" if event.data["delivery_status"] == "partial" else "answered"

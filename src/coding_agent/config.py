@@ -62,6 +62,7 @@ class Config:
     final_answer_timeout: float = 30.0
     maintenance_timeout: float = 30.0
     progress_interval: float = 10.0
+    turn_timeout: float = 1800.0
 
 
 def load_config(path: str | Path = "config.yaml") -> Config:
@@ -114,7 +115,7 @@ def validate_config(cfg: Config) -> None:
     if type(cfg.team_idle_timeout) not in (int, float) or cfg.team_idle_timeout < 0:
         raise ValueError("配置 team_idle_timeout 必须是非负数")
     for name in ("model_timeout", "model_connect_timeout", "model_idle_timeout",
-                 "final_answer_timeout", "maintenance_timeout", "progress_interval"):
+                 "final_answer_timeout", "maintenance_timeout", "progress_interval", "turn_timeout"):
         value = getattr(cfg, name)
         if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
             raise ValueError(f"配置 {name} 必须是有限正数（秒）")
