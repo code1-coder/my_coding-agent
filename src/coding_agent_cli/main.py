@@ -130,7 +130,7 @@ def _tool_summary(name: str, parameters: Any) -> list[str]:
     return []
 
 
-def _print_event(event: LoopEvent, *, color: bool = True) -> None:
+def _print_event(event: LoopEvent, *, color: bool = True, can_retry: bool = False) -> None:
     """渲染正文以外的运行事件。"""
     if event.type == "tool_start":
         label = f"> {_terminal_text(event.tool_name)}"
@@ -195,6 +195,10 @@ def _print_event(event: LoopEvent, *, color: bool = True) -> None:
         click.echo(f"\n[部分交付] {reason} · 轮次 {budget['iterations_used']}/{budget['iteration_limit']}，"
                    f"工具批次 {budget['tool_batches']}，成功 {counts['succeeded']}，失败 {counts['failed']}，"
                    f"终止未确认 {counts['termination_unconfirmed']}", err=True)
+        if event.data.get("recovery_blocked"):
+            click.echo(event.data["recovery_blocked"], err=True)
+        elif can_retry and event.data.get("recovery_id"):
+            click.echo("输入 /retry 继续处理待查事项。", err=True)
     elif event.type in ("warning", "iteration_budget_warning"):
         click.echo("\n" + event.text, err=True)
     elif event.type == "error":
@@ -239,7 +243,7 @@ async def _render_turn(operation: AsyncGenerator[LoopEvent, None], *, show_text:
                         final = event
                     if event.type == "error" and fail_on_error:
                         raise click.ClickException(event.text)
-                    _print_event(event, color=color)
+                    _print_event(event, color=color, can_retry=not fail_on_error)
         finally:
             # 流中断时保留已经收到、尚未被 reset 撤回的正文，原异常仍由入口处理。
             flush_text()

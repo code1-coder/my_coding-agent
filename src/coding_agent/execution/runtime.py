@@ -35,7 +35,7 @@ from coding_agent.tools.registry import ToolRegistry
 
 from .analysis import ANALYSIS_READ_TOOLS, AnalysisProgress, resolve_analysis_dimensions
 from .events import LoopEvent
-from .loop import AgentLoop, ShellExecutions, TurnProgress
+from .loop import RESUMABLE_STOPS, AgentLoop, ShellExecutions, TurnProgress
 from .turn_budget import TurnBudget, TurnDeadline, TurnTimeExpired, maintenance_budget
 
 
@@ -64,6 +64,7 @@ class _TurnCheckpoint:
     configuration: tuple
     retry_at: float | None
     request_id: str
+    partial_summary: str | None = None
 
 
 class AgentRuntime:
@@ -331,6 +332,25 @@ class AgentRuntime:
             raise RetryUnavailable(f"模型服务要求冷却，请至少等待 {math.ceil(remaining)} 秒。")
         return checkpoint
 
+    def _save_checkpoint(self, event: LoopEvent, prompt: str, progress: TurnProgress, configuration: tuple,
+                         *, retry_at: float | None = None) -> None:
+        partial = event.type == "done"
+        if progress.uncertain_tools or self._closed:
+            if partial and progress.uncertain_tools:
+                event.data["recovery_blocked"] = "部分工具终止未确认，请先核对实际状态，再发起新的请求。"
+            return
+        recovery_id = uuid.uuid4().hex
+        # 只保留已入库的收尾正文，流式草稿不作为后续执行的结论。
+        summary = self.messages[-1]["content"][0]["text"][-4000:] if partial else None
+        self._checkpoint = _TurnCheckpoint(
+            recovery_id, prompt, progress, self._history_digest(), configuration,
+            retry_at, event.data.get("request_id", ""), summary,
+        )
+        remaining = max(0, math.ceil((retry_at or 0) - asyncio.get_running_loop().time()))
+        event.data.update(recovery_id=recovery_id, retry_after_seconds=remaining)
+        if remaining:
+            event.text += f"\n模型服务要求冷却，请至少等待 {remaining} 秒后续接。"
+
     async def retry_turn(self, recovery_id: str | None = None, *, stream: bool = True,
                          shell_output: bool = False,
                          shell_executions: ShellExecutions | None = None) -> AsyncIterator[LoopEvent]:
@@ -344,8 +364,20 @@ class AgentRuntime:
                 raise PermissionError(f"续接被 Hook 阻止：{blocked}")
             self._retry_checkpoint(checkpoint.id)
             self._checkpoint = None
-            # 历史摘要已校验：只移除本地失败说明，不移除已配对的工具结果。
+            # 历史摘要已校验：报告移入续接上下文，已配对的工具结果仍留在历史。
             self.messages.pop()
+            if checkpoint.partial_summary is not None:
+                progress = checkpoint.progress
+                progress.iteration = 0
+                progress.no_progress_read_rounds = 0
+                progress.tool_failure_streaks.clear()
+                progress.budget = TurnBudget()
+                progress.recovery = RecoveryState(current_model=self.provider.model_id)
+                progress.continuation = checkpoint.partial_summary
+                progress.recheck_on_resume = True
+                progress.stale_read_results = False
+                if progress.analysis is not None:
+                    progress.analysis.restart_budget()
             async with aclosing(self._execute_turn(checkpoint.prompt, stream=stream, checkpoint=checkpoint,
                                                    shell_output=shell_output, shell_executions=shell_executions)) as events:
                 async for event in events:
@@ -367,7 +399,7 @@ class AgentRuntime:
         loop = self.make_loop(registry, system="", analysis=analysis is not None,
                               shell_output=shell_output, shell_executions=shell_executions)
         budget = checkpoint.progress.budget if checkpoint else TurnBudget()
-        # 用户主动重试是新的执行时间窗，保留已确认的历史与累计轮次。
+        # 请求失败重试保留累计轮次，预算续接已在入口重置轮次，两者都获得新的时间窗。
         budget.deadline = deadline = TurnDeadline(self.cfg.turn_timeout, self.cfg.final_answer_timeout)
         relevant = ""
         configuration = self._retry_configuration()
@@ -383,27 +415,25 @@ class AgentRuntime:
                     while (event := await deadline.advance(events)) is not None:
                         yield event
             except TurnTimeExpired:
-                async for event in loop.timeout_events(self.messages, budget):
+                progress = checkpoint.progress if checkpoint else TurnProgress(
+                    RecoveryState(current_model=self.provider.model_id), budget=budget, goal=prompt,
+                )
+                async for event in loop.timeout_events(self.messages, budget, goal=prompt):
+                    if event.type == "done":
+                        self._save_checkpoint(event, prompt, progress, configuration)
                     yield event
                 return
         loop.system_prompt = self.system_prompt(registry, relevant, analysis=analysis is not None)
         done = None
         async with aclosing(loop.run(self.messages, stream=stream, analysis=analysis, budget=budget,
-                                     resume=checkpoint.progress if checkpoint else None)) as events:
+                                     resume=checkpoint.progress if checkpoint else None, goal=prompt)) as events:
             async for event in events:
                 if checkpoint:
                     event.data["recovered_from_request_id"] = checkpoint.request_id
                 if event.type == "error":
                     error = loop.request_failure
-                    if error and not loop.progress.uncertain_tools and not self._closed:
-                        recovery_id = uuid.uuid4().hex
-                        self._checkpoint = _TurnCheckpoint(recovery_id, prompt, loop.progress,
-                                                          self._history_digest(), configuration,
-                                                          error.retry_at, event.data.get("request_id", ""))
-                        remaining = max(0, math.ceil((error.retry_at or 0) - asyncio.get_running_loop().time()))
-                        event.data.update(recovery_id=recovery_id, retry_after_seconds=remaining)
-                        if remaining:
-                            event.text += f"\n模型服务要求冷却，请至少等待 {remaining} 秒后续接。"
+                    if error:
+                        self._save_checkpoint(event, prompt, loop.progress, configuration, retry_at=error.retry_at)
                     yield event
                     return
                 if event.type == "done":
@@ -412,6 +442,7 @@ class AgentRuntime:
                     yield event
         if analysis is not None or (done is not None and done.data.get("stop_reason") == "turn_timeout"):
             if done is not None:
+                self._save_partial_checkpoint(done, prompt, loop.progress, configuration)
                 yield done
             return
         deadline.begin_finalization()
@@ -443,7 +474,13 @@ class AgentRuntime:
             yield LoopEvent(type="warning", text=f"[记忆] 写入失败：{exc}")
         if done is not None:
             done.data["budget"] = budget.snapshot(loop.max_iterations)
+            self._save_partial_checkpoint(done, prompt, loop.progress, configuration)
         yield done or LoopEvent(type="done")
+
+    def _save_partial_checkpoint(self, event: LoopEvent, prompt: str, progress: TurnProgress,
+                                 configuration: tuple) -> None:
+        if event.data.get("delivery_status") == "partial" and event.data.get("stop_reason") in RESUMABLE_STOPS:
+            self._save_checkpoint(event, prompt, progress, configuration)
 
     async def run_child(self, messages: list[dict[str, Any]], system: str, *, agent_name: str,
                         registry: ToolRegistry, max_iterations: int) -> str:

@@ -486,6 +486,27 @@ def test_cli_reports_partial_delivery_at_iteration_limit(tmp_path, monkeypatch, 
         assert result.stderr.count("接近本轮执行轮次上限") == 1
 
 
+def test_chat_continues_partial_delivery_with_fresh_budget(tmp_path, monkeypatch):
+    from test_runtime import ScriptedProvider, text_response, tool_response
+
+    (tmp_path / "source.txt").write_text("需要保留的证据", encoding="utf-8")
+    provider = ScriptedProvider([
+        tool_response("read_file", {"path": "source.txt"}),
+        text_response("已找到证据，解释仍待完成。"),
+        text_response("已根据证据补齐解释。"),
+    ])
+    monkeypatch.setattr(main, "load_config", lambda _: Config(workdir=str(tmp_path), max_iterations=1))
+    monkeypatch.setattr(main, "_build_provider", lambda _: provider)
+    result = CliRunner().invoke(main.cli, ["chat"], input="读取源文件并解释\n/retry\nexit\n")
+
+    assert result.exit_code == 0, result.exception
+    assert "输入 /retry 继续处理待查事项" in result.stderr
+    assert "已根据证据补齐解释" in result.stdout
+    resumed = [call for call in provider.calls if call["tools"]][-1]
+    assert "需要保留的证据" in str(resumed["messages"])
+    assert "解释仍待完成" in str(resumed["messages"])
+
+
 @pytest.mark.parametrize("user_input", ["q\n", "exit\n", ""])
 def test_chat_closes_provider_on_quit_or_eof(provider, user_input):
     result = CliRunner().invoke(main.cli, ["chat"], input=user_input)

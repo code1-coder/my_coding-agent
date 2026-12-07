@@ -79,6 +79,15 @@ class AnalysisProgress:
     def pending_dimensions(self) -> list[str]:
         return [item for item in self.dimensions if item not in self.findings]
 
+    def restart_budget(self) -> None:
+        """用户主动续接时重新开放取证，保留证据、结论及此前遇到的阻塞。"""
+        self.batches = self.stalled = self.stalled_controls = 0
+        self.finished = False
+        for dimension, (status, finding, _) in list(self.findings.items()):
+            if status == "blocked":
+                self.review_gaps[dimension] = finding
+                del self.findings[dimension]
+
     def register(self, registry: ToolRegistry) -> None:
         registry.register(
             name=_ANALYSIS_CHECKPOINT,
@@ -293,10 +302,11 @@ class AnalysisProgress:
             [str, str, asyncio.TaskGroup, asyncio.Event],
             Awaitable[tuple[str | None, asyncio.Task[str | None] | None]],
         ],
-        *, before_recheck: Callable[[], Awaitable[Any]] | None = None,
+        *, before_recheck: Callable[[], Awaitable[Any]] | None = None, include_uncited: bool = False,
     ) -> None:
         """通过 Loop 提供的授权回调复核源码，再一次性应用失效结果。"""
-        cited = {ref: self.evidence[ref] for _, _, refs in self.findings.values() for ref in refs}
+        cited = (self.evidence if include_uncited else
+                 {ref: self.evidence[ref] for _, _, refs in self.findings.values() for ref in refs})
         expected = {item.source_path: item.version for item in cited.values() if item.version}
         versions: dict[str, str | None] = {}
         checks: dict[str, asyncio.Task[str | None]] = {}
@@ -342,5 +352,8 @@ class AnalysisProgress:
             "repeated_tool_failure": "工具连续失败，已停止检查。",
             "no_progress": "未获取新的读取证据。",
         }[reason]
-        text = f"{'分析完成' if complete else '分析部分交付'}：{notice}\n\n{self.summary()}\n\n仅作静态检查，未运行项目代码。"
+        text = f"{'分析完成' if complete else '分析部分交付'}：{notice}\n\n{self.summary()}"
+        if not complete:
+            text += "\n\n下一步：补查未确认的维度，复核相关源码依据。"
+        text += "\n\n仅作静态检查，未运行项目代码。"
         return text, complete

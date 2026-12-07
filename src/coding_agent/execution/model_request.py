@@ -49,7 +49,7 @@ class ModelRequest:
         select_provider: Callable[[str], LLMProvider],
         list_tools: Callable[[], list[dict[str, Any]]],
         emit: Callable[..., Awaitable[Any]],
-        include_analysis_view: Callable[[list[dict[str, Any]]], None] | None,
+        prepare_messages: Callable[[list[dict[str, Any]]], None] | None, analysis: bool,
         system_prompt: str, max_tokens: int, max_attempts: int, resuming_request: bool,
         model_timeout: float, model_connect_timeout: float, model_idle_timeout: float,
         progress_interval: float, agent_name: str,
@@ -64,7 +64,8 @@ class ModelRequest:
         self.select_provider = select_provider
         self.list_tools = list_tools
         self.emit = emit
-        self.include_analysis_view = include_analysis_view
+        self.prepare_messages = prepare_messages
+        self.analysis = analysis
         self.system_prompt = system_prompt
         self.max_tokens = max_tokens
         self.resuming_request = resuming_request
@@ -145,7 +146,7 @@ class ModelRequest:
         nonstream_submitted = False
         self._retry_until = None
         provider = self.select_provider(self.recovery_state.current_model)
-        show_text = self.include_analysis_view is None
+        show_text = not self.analysis
         self._activity.begin_provider_attempt(
             http_observed=bool(getattr(provider, "http_activity_supported", False)),
         )
@@ -154,12 +155,12 @@ class ModelRequest:
         try:
             blocked = await self.emit(EventType.PRE_LLM_CALL, messages=self.messages,
                                       purpose="agent", model=provider.model_id,
-                                      analysis=self.include_analysis_view is not None)
+                                      analysis=self.analysis)
             if blocked is not None:
                 raise PermissionError(f"模型调用被 Hook 阻止：{blocked}")
             provider_messages = _provider_messages(self.messages)
-            if self.include_analysis_view is not None:
-                self.include_analysis_view(provider_messages)
+            if self.prepare_messages is not None:
+                self.prepare_messages(provider_messages)
             kwargs = dict(
                 messages=provider_messages, tools=[] if self.final_only else self.list_tools(),
                 system=self.system_prompt, max_tokens=(

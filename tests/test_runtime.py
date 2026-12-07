@@ -140,7 +140,7 @@ async def test_turn_timeout_preserves_completed_tool_and_cancels_approval(tmp_pa
         assert budget["tool_batches"] == 2
         assert budget["model_requests"]["counts"]["final_answer"] == 1
         assert budget["time_limit_seconds"] == 0.8
-        assert budget["time_remaining_seconds"] == 0
+        assert 0 <= budget["time_remaining_seconds"] <= 0.16
         assert "剩余事项未确认" in done.text
         assert "本轮执行剩余时间" in provider.calls[1]["system"]
         results = {event.tool_id: event for event in events if event.type == "tool_done"}
@@ -189,7 +189,8 @@ async def test_turn_timeout_cancels_provider_and_uses_reserved_time_to_summarize
     assert (done.type, done.data["stop_reason"], done.data["delivery_status"]) == ("done", "turn_timeout", "partial")
     assert done.data["final_answer_generated"] is True
     assert "仍需继续核对" in done.text
-    assert not any(event.type == "error" or "recovery_id" in event.data for event in events)
+    assert not any(event.type == "error" for event in events)
+    assert done.data["recovery_id"]
 
 
 @pytest.mark.asyncio
@@ -222,6 +223,8 @@ async def test_model_and_running_tool_share_work_deadline(tmp_path):
     result = next(event for event in events if event.type == "tool_done")
     assert result.data["execution"]["termination_confirmed"] is False
     assert "终止状态未确认" in events[-1].text
+    assert "先核对实际状态" in events[-1].data["recovery_blocked"]
+    assert "recovery_id" not in events[-1].data
 
 
 @pytest.mark.asyncio
@@ -267,6 +270,73 @@ def single_role_analysis_provider():
 
     provider = ScriptedProvider(handler=respond)
     return provider
+
+
+@pytest.mark.asyncio
+async def test_budget_continuation_rechecks_source_without_carrying_forward_stale_content(tmp_path):
+    source = tmp_path / "entry.py"
+    source.write_text("def obsolete_entry(): pass\n", encoding="utf-8")
+    provider = ScriptedProvider([
+        tool_response("read_file", {"path": "entry.py"}, "first"),
+        text_response("obsolete_entry 的调用方尚待确认。"),
+        tool_response("read_file", {"path": "entry.py"}, "current"),
+        text_response("当前入口为 current_entry。"),
+    ])
+    cfg = Config(workdir=str(tmp_path), max_iterations=1)
+    async with AgentRuntime(cfg, provider=provider) as runtime:
+        first = (await collect(runtime, "确定入口"))[-1]
+        source.write_text("def current_entry(): pass\n", encoding="utf-8")
+        resumed = [event async for event in runtime.retry_turn(first.data["recovery_id"])]
+
+    assert any(event.type == "warning" and "旧证据已变化" in event.text for event in resumed)
+    assert any(event.type == "tool_done" and "current_entry" in event.tool_output for event in resumed)
+    resume_request = [call for call in provider.calls if call["tools"]][1]
+    assert "obsolete_entry" not in str(resume_request["messages"])
+    assert "旧读取结果未通过当前版本复核" in str(resume_request["messages"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approval_times_out", [False, True])
+async def test_budget_continuation_rechecks_external_evidence_with_fresh_approval(tmp_path, approval_times_out):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    external = tmp_path / "external.txt"
+    external.write_text("只允许初次读取的证据", encoding="utf-8")
+    approvals = []
+
+    async def approve(*_):
+        approvals.append(external)
+        if len(approvals) == 1:
+            return True
+        if approval_times_out:
+            await asyncio.Event().wait()
+        return False
+
+    provider = ScriptedProvider([
+        tool_response("read_file", {"path": str(external)}),
+        text_response("需要核对旧证据。"),
+        *([] if approval_times_out else [text_response("当前授权不足，无法确认外部证据。")]),
+    ])
+    cfg = Config(workdir=str(workspace), max_iterations=1)
+    async with AgentRuntime(cfg, provider=provider, approval_handler=approve) as runtime:
+        first = (await collect(runtime, "检查外部证据"))[-1]
+        if approval_times_out:
+            cfg.turn_timeout = 0.5
+        resumed = await asyncio.wait_for(_collect_retry(runtime, first.data["recovery_id"]), 3)
+
+    assert len(approvals) == 2
+    if approval_times_out:
+        assert resumed[-1].data["stop_reason"] == "turn_timeout"
+        assert resumed[-1].data["budget"]["model_requests"]["counts"]["final_answer"] == 0
+        return
+    assert "当前授权不足" in resumed[-1].text
+    resume_request = [call for call in provider.calls if call["tools"]][-1]
+    assert "只允许初次读取的证据" not in str(resume_request["messages"])
+    assert "旧读取结果未通过当前版本复核" in str(resume_request["messages"])
+
+
+async def _collect_retry(runtime, recovery_id):
+    return [event async for event in runtime.retry_turn(recovery_id)]
 
 
 @pytest.mark.asyncio

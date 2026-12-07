@@ -507,7 +507,7 @@ function addRetryButton(node, data) {
   button.className = 'button secondary retry-request';
   const icon = document.createElement('i');
   icon.dataset.icon = 'refresh-cw';
-  button.append(icon, document.createTextNode('重试本次请求'));
+  button.append(icon, document.createTextNode(data.delivery_status === 'partial' ? '继续处理待查事项' : '重试本次请求'));
   node.append(button);
   renderIcons(node);
   const delay = Math.max(0, data.retry_after_seconds || 0);
@@ -546,8 +546,10 @@ function handleEvent(data) {
     appendMessage('system', data.text);
   } else if (data.type === 'done' && data.delivery_status === 'partial' && data.budget) {
     const { iterations_used: used, iteration_limit: limit, tool_batches: batches, tool_results: counts } = data.budget;
-    appendMessage('system', `部分交付 · ${data.stop_reason}\n轮次 ${used}/${limit}，工具批次 ${batches}，` +
-      `成功 ${counts.succeeded}，失败 ${counts.failed}，终止未确认 ${counts.termination_unconfirmed}`);
+    const node = appendMessage('system', `部分交付 · ${data.stop_reason}\n轮次 ${used}/${limit}，工具批次 ${batches}，` +
+      `成功 ${counts.succeeded}，失败 ${counts.failed}，终止未确认 ${counts.termination_unconfirmed}` +
+      (data.recovery_blocked ? '\n' + data.recovery_blocked : ''));
+    if (data.recovery_id) addRetryButton(node, data);
   } else if (data.type === 'memory_saved') {
     appendMessage('system', '已将 ' + data.count + ' 条信息保存到项目记忆。', 'success');
   } else if (data.type === 'warning' || data.type === 'error') {

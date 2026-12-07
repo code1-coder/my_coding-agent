@@ -169,6 +169,8 @@ def test_web_delivers_partial_result_at_iteration_limit(configured_server, tmp_p
     assert "部分交付" in final_event["text"]
     if summary != "answer":
         assert "write_file" in final_event["text"] and "未确认" in final_event["text"]
+        assert "写入并核对两份文件" in final_event["text"]
+        assert "first.txt" in final_event["text"] and "下一步" in final_event["text"]
     budget = final_event["budget"]
     assert (budget["iterations_used"], budget["iteration_limit"], budget["tool_batches"]) == (2, 2, 2)
     assert budget["tool_results"] == {
@@ -185,6 +187,37 @@ def test_web_delivers_partial_result_at_iteration_limit(configured_server, tmp_p
     assert {req["phase"] for req in requests["recent"]} == {"main", "final_answer", "maintenance"}
     assert len({req["request_id"] for req in requests["recent"]}) == 4
     assert all(req["http_request_attempts"] is None for req in requests["recent"])
+
+
+def test_web_continues_budget_checkpoint_in_its_session_without_replaying_write(configured_server, tmp_path,
+                                                                                     monkeypatch):
+    cfg, _ = configured_server
+    cfg.max_iterations = 1
+    write = {"path": "first.txt", "content": "保留已有写入"}
+    provider = ScriptedProvider([
+        tool_response("write_file", write),
+        text_response("已写入 first.txt，第二份文件待写入。"),
+        ProviderResponse(content=[
+            *tool_response("write_file", write, "duplicate").content,
+            *tool_response("write_file", {"path": "second.txt", "content": "补齐"}, "pending").content,
+        ], stop_reason="tool_use"),
+        text_response("第二份文件已补齐。"),
+    ])
+    monkeypatch.setattr(server, "_get_provider", lambda _: provider)
+    with TestClient(server.app) as client:
+        first = decode_events(client.post("/chat", json={"prompt": "写入两份文件", "session_id": "delivery"}))[-1]
+        assert first["delivery_status"] == "partial"
+        body = {"session_id": "delivery", "recovery_id": first["recovery_id"]}
+        assert client.post("/chat/retry", json={**body, "session_id": "other"}).status_code == 404
+        (tmp_path / "first.txt").write_text("保留用户后续修改", encoding="utf-8")
+        events = decode_events(client.post("/chat/retry", json=body))
+        assert client.post("/chat/retry", json=body).status_code == 409
+
+    assert "第二份文件待写入" in str(provider.calls[3]["messages"])
+    assert any(event.get("tool_id") == "duplicate" and event.get("is_error") for event in events)
+    assert (tmp_path / "first.txt").read_text(encoding="utf-8") == "保留用户后续修改"
+    assert (tmp_path / "second.txt").read_text(encoding="utf-8") == "补齐"
+    assert events[-1]["budget"]["iterations_used"] == 1
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Selector 事件循环不支持子进程")

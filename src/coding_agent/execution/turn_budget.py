@@ -95,10 +95,13 @@ class TurnBudget:
     })
     recent_requests: deque = field(default_factory=lambda: deque(maxlen=_REQUEST_LIMIT))
 
-    def record_tool(self, name: str, execution_id: str, outcome: ToolOutcome) -> None:
+    def record_tool(self, name: str, execution_id: str, outcome: ToolOutcome, target: str = "") -> None:
         self.tool_results.record(outcome)
         self.last_tool_batch.record(outcome)
-        self.evidence.append({"tool_name": name, "execution_id": execution_id, "outcome": outcome})
+        # 路径已出现在工具事件中。此处只保留有界路径显示，不保存命令、参数或文件正文。
+        target = "".join(char if char.isprintable() else " " for char in target[:200]).strip()
+        self.evidence.append({"tool_name": name, "execution_id": execution_id, "outcome": outcome,
+                              **({"target": target} if target else {})})
 
     def record_request(self, request_id: str, phase: RequestPhase, attempts: int, activity: RequestActivity) -> None:
         self.request_counts[phase] += 1
