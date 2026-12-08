@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from click.testing import CliRunner
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketState
 
@@ -14,6 +15,7 @@ import coding_agent.server.app as server
 from coding_agent.config import Config
 from coding_agent.memory import MemoryStore
 from coding_agent.providers.base import ModelRequestError, ProviderResponse
+from coding_agent_cli import main as cli_main
 from test_code_tools import _process_running
 from test_runtime import ScriptedProvider, single_role_analysis_provider, text_response, tool_response
 
@@ -127,6 +129,71 @@ def test_web_delivers_result_after_real_file_write(configured_server, tmp_path, 
         assert sum(event["type"] == "tool_start" for event in events) == 1
         assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "verified"
         assert server.app.state.web.runtimes["delivery"].messages[-1]["content"][0]["text"] == visible
+
+
+@pytest.mark.parametrize(("reads", "limit", "reason", "status"), [
+    pytest.param(0, 10, "end_turn", "answered", id="direct"),
+    pytest.param(1, 10, "end_turn", "answered", id="with-evidence"),
+    pytest.param(4, 10, "no_progress", "partial", id="no-progress"),
+    pytest.param(1, 1, "max_iterations", "partial", id="summary-timeout"),
+])
+def test_cli_and_web_agree_on_delivery(configured_server, tmp_path, monkeypatch, reads, limit, reason, status):
+    cfg, _ = configured_server
+    cfg.max_iterations = limit
+    cfg.final_answer_timeout = 0.1
+    (tmp_path / "note.txt").write_text("引用自文件的证据", encoding="utf-8")
+    prompt = "请回答当前问题，并说明仍待核对的事项。"
+    answer = "note.txt 记录了证据：引用自文件的证据。" if reads else "根据已有上下文直接回答。"
+    summary_timed_out = reason == "max_iterations"
+
+    class Provider(ScriptedProvider):
+        async def create_message(self, messages, tools=None, system="", max_tokens=8000):
+            if summary_timed_out and tools == []:
+                await asyncio.Future()
+            response = await super().create_message(messages, tools, system, max_tokens)
+            if reads and tools is not None and response.stop_reason == "end_turn":
+                assert "引用自文件的证据" in str(messages)
+            return response
+
+    def build_provider(_):
+        steps = [tool_response("read_file", {"path": "note.txt"}, f"read-{i}") for i in range(reads)]
+        if not summary_timed_out:
+            steps.append(text_response(answer))
+        return Provider(steps)
+
+    monkeypatch.setattr(cli_main, "load_config", lambda _: cfg)
+    monkeypatch.setattr(cli_main, "_build_provider", build_provider)
+    monkeypatch.setattr(server, "_get_provider", build_provider)
+    cli_result = CliRunner().invoke(cli_main.cli, ["run", "--strict-exit", prompt])
+    with TestClient(server.app) as client:
+        response = client.post("/chat", json={"prompt": prompt})
+    assert response.status_code == 200
+    events = decode_events(response)
+    final = events[-1]
+    assert (final["type"], final["stop_reason"], final["delivery_status"]) == ("done", reason, status)
+    assert sum(event["type"] == "tool_start" for event in events) == reads
+    budget = final["budget"]
+    used = reads + (status == "answered")
+    assert (budget["iterations_used"], budget["iteration_limit"], budget["tool_batches"]) == (used, limit, reads)
+    assert budget["tool_results"] == {"succeeded": reads, "failed": 0, "termination_unconfirmed": 0}
+
+    assert cli_result.exit_code == (3 if status == "partial" else 0), cli_result.exception
+    if status == "partial":
+        notice = (f"[部分交付] {reason} · 轮次 {used}/{limit}，工具批次 {reads}，"
+                  f"成功 {reads}，失败 0，终止未确认 0")
+        assert notice in cli_result.stderr
+    else:
+        assert "[部分交付]" not in cli_result.stderr
+        assert ("> read_file note.txt" in cli_result.stdout) is bool(reads)
+
+    if summary_timed_out:
+        # 两次执行的引用编号各自生成，只对照用户可核对的目标、缺口和下一步。
+        assert final["final_answer_generated"] is False
+        for fragment in (prompt, "read_file", "note.txt", "未确认", "下一步"):
+            assert fragment in final["text"] and fragment in cli_result.stdout
+    else:
+        assert answer in final["text"]
+        assert final["text"] in cli_result.stdout
 
 
 @pytest.mark.parametrize("summary", ["answer", "error", "tools", "timeout"])
