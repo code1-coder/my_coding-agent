@@ -1,4 +1,5 @@
 import { renderIcons } from './icons.js';
+import { readSseEvents } from './transport/sse.js';
 
 const $ = id => document.getElementById(id);
 const statuses = { pending: '待处理', in_progress: '进行中', completed: '已完成' };
@@ -599,7 +600,6 @@ function stopChat() {
   if (chat.stopId) void requestStop(chat);
 }
 
-// 按完整 SSE 数据帧解析，正确保留跨网络分片的中文字符和未结束的帧。
 async function send(recoveryId = null) {
   const prompt = $('prompt-input').value.trim();
   if ((!prompt && !recoveryId) || state.sending) return;
@@ -631,30 +631,26 @@ async function send(recoveryId = null) {
   setAgentState('正在思考', true);
   let streamFailed = false;
   let receivedDone = false;
-  const consume = frame => {
-    const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
-    if (data) {
-      const event = JSON.parse(data);
-      if (event.type === 'error') streamFailed = true;
-      if (event.type === 'chat_started') {
-        chat.stopId = event.stop_id;
-        if (chat.stopping) void requestStop(chat);
-      } else if (event.type === 'tool_start') {
-        chat.pending.add(event.execution_id);
-      } else if (event.type === 'tool_done') {
-        chat.pending.delete(event.execution_id);
-      } else if (event.type === 'chat_stopped') {
-        receivedDone = true;
-        const unconfirmed = event.unconfirmed_execution_ids;
-        showPendingStop(unconfirmed, '终止未确认');
-        appendMessage('system', unconfirmed.length ? '本轮已取消，部分工具终止未确认。' : '本轮已取消。',
-          unconfirmed.length ? 'error' : '');
-      } else if (event.type === 'done') receivedDone = true;
-      handleEvent(event);
-      if (event.type === 'tool_start') {
-        if (chat.stopId && event.stoppable) addShellStop(chat, event.execution_id);
-        if (chat.stopping) showPendingStop([event.execution_id], '正在停止');
-      }
+  const consume = event => {
+    if (event.type === 'error') streamFailed = true;
+    if (event.type === 'chat_started') {
+      chat.stopId = event.stop_id;
+      if (chat.stopping) void requestStop(chat);
+    } else if (event.type === 'tool_start') {
+      chat.pending.add(event.execution_id);
+    } else if (event.type === 'tool_done') {
+      chat.pending.delete(event.execution_id);
+    } else if (event.type === 'chat_stopped') {
+      receivedDone = true;
+      const unconfirmed = event.unconfirmed_execution_ids;
+      showPendingStop(unconfirmed, '终止未确认');
+      appendMessage('system', unconfirmed.length ? '本轮已取消，部分工具终止未确认。' : '本轮已取消。',
+        unconfirmed.length ? 'error' : '');
+    } else if (event.type === 'done') receivedDone = true;
+    handleEvent(event);
+    if (event.type === 'tool_start') {
+      if (chat.stopId && event.stoppable) addShellStop(chat, event.execution_id);
+      if (chat.stopping) showPendingStop([event.execution_id], '正在停止');
     }
   };
   try {
@@ -673,17 +669,7 @@ async function send(recoveryId = null) {
       $('analysis-dimensions').querySelectorAll('input').forEach(input => { input.checked = true; });
     }
     document.querySelectorAll('.retry-request').forEach(button => button.remove());
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    while (true) {
-      const { done, value } = await reader.read();
-      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
-      const frames = buffer.split(/\r?\n\r?\n/);
-      buffer = frames.pop() || '';
-      frames.forEach(consume);
-      if (done) { if (buffer.trim()) consume(buffer); break; }
-    }
+    await readSseEvents(response.body, consume);
     if (!receivedDone && !streamFailed) throw new Error('响应提前中断，请重试或检查连接。');
   } catch (error) {
     streamFailed = true;

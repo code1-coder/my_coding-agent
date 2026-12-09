@@ -345,15 +345,17 @@ deny_list:                 # bash 命令的硬阻止子串，可按需补充
 | `src/coding_agent/prompt.py` | 系统提示词组装和缓存 |
 | `src/coding_agent/server/` | `app.py` 提供 HTTP、SSE 和 WebSocket 入口，`state.py` 在应用生命周期内管理会话、审批、连接与对话任务 |
 | `src/coding_agent_cli/` | 命令行入口 |
-| `web/` | 工作台页面、样式、交互与本地图标资源 |
+| `web/` | 原生浏览器工作台，`dashboard.js` 负责页面入口和交互，`icons.js` 加载本地图标 |
+| `web/transport/` | 浏览器传输模块，`sse.js` 将对话响应分片解码为完整事件 |
 | `skills/` | 项目技能说明 |
 | `tests/`、`examples/` | 测试与演示脚本 |
+| `tests/web/transport/` | 浏览器传输模块的 Node.js 测试 |
 | `config.example.yaml`、`.env.example` | 可提交的配置模板；复制为本地配置后使用 |
 | `.github/workflows/tests.yml` | GitHub Actions 自动测试 |
 | `docs/github-upload.md` | 首次上传 GitHub 的步骤与提交范围 |
 | `pyproject.toml`、`requirements.txt` | 项目元数据与依赖声明 |
 
-本地开发可用根 `AGENTS.md` 记录全仓约束，用各 Python 包内的 `AGENTS.md` 记录包结构和特有约束。两类文件都由 `.gitignore` 忽略，随本地工作区保存；共享结构以本节为准。
+本地开发使用根 `AGENTS.md` 记录全仓约束，在 Python 包与 Web 模块目录内使用 `AGENTS.md` 记录各自的结构和约束。这些文件由 `.gitignore` 忽略，共享结构见本节。
 
 运行过程中，任务、记忆和团队消息等数据由相应模块保存到工作目录下的 `.tasks/`、`.memory/` 和 `.team/`；上下文压缩还可能生成 `.transcripts/` 和 `.task_outputs/`。
 
