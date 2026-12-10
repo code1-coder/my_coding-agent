@@ -345,11 +345,13 @@ deny_list:                 # bash 命令的硬阻止子串，可按需补充
 | `src/coding_agent/prompt.py` | 系统提示词组装和缓存 |
 | `src/coding_agent/server/` | `app.py` 提供 HTTP、SSE 和 WebSocket 入口，`state.py` 在应用生命周期内管理会话、审批、连接与对话任务 |
 | `src/coding_agent_cli/` | 命令行入口 |
-| `web/` | 原生浏览器工作台，`dashboard.js` 负责页面入口和交互，`icons.js` 加载本地图标 |
+| `web/` | 原生浏览器工作台，`dashboard.js` 负责看板页面与事件接线，`icons.js` 加载本地图标 |
 | `web/transport/` | 浏览器传输模块，`sse.js` 将对话响应分片解码为完整事件 |
+| `web/conversation/` | 浏览器对话状态模块，管理运行终态、审批等待及停止状态 |
 | `skills/` | 项目技能说明 |
 | `tests/`、`examples/` | 测试与演示脚本 |
 | `tests/web/transport/` | 浏览器传输模块的 Node.js 测试 |
+| `tests/web/conversation/` | 浏览器对话状态模块的 Node.js 测试 |
 | `config.example.yaml`、`.env.example` | 可提交的配置模板；复制为本地配置后使用 |
 | `.github/workflows/tests.yml` | GitHub Actions 自动测试 |
 | `docs/github-upload.md` | 首次上传 GitHub 的步骤与提交范围 |

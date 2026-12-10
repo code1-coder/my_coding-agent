@@ -1,5 +1,6 @@
 import { renderIcons } from './icons.js';
 import { readSseEvents } from './transport/sse.js';
+import { ConversationState } from './conversation/index.js';
 
 const $ = id => document.getElementById(id);
 const statuses = { pending: '待处理', in_progress: '进行中', completed: '已完成' };
@@ -9,11 +10,19 @@ const sessionId = sessionStorage.getItem('coding-agent-session') || crypto.rando
 sessionStorage.setItem('coding-agent-session', sessionId);
 
 const state = {
-  tasks: [], workspace: null, filter: 'all', sending: false, chat: null,
+  tasks: [], workspace: null, filter: 'all',
   assistant: null, tools: new Map(), approvals: new Map(), refreshing: null,
   tasksSignature: '', workspaceSignature: '', wsConnected: false, httpReady: false,
   closing: false, ws: null, reconnect: null, poll: null,
 };
+const conversation = new ConversationState();
+conversation.subscribe(current => {
+  $('send-btn').disabled = current.sending;
+  $('analysis-mode').disabled = current.sending;
+  $('analysis-dimensions').disabled = current.sending;
+  $('stop-btn').hidden = !current.current;
+  $('stop-btn').disabled = current.status === 'stopping';
+});
 
 // 所有动态文本先转义；模型输出、任务名称与记忆内容均不能作为 HTML 执行。
 function escapeHtml(value) {
@@ -336,10 +345,10 @@ function finishAssistant(node) {
 }
 
 function setAgentState(label, working = false) {
-  if (state.chat?.stopping) {
+  if (conversation.status === 'stopping') {
     label = '正在停止';
     working = true;
-  } else if ([...state.approvals.values()].some(entry => entry.state === 'pending')) {
+  } else if (conversation.status === 'waiting_approval') {
     label = '等待你的审批';
     working = true;
   }
@@ -400,14 +409,14 @@ function addShellStop(chat, executionId) {
   button.hidden = chat.stopping;
   card.querySelector('.tool-header').append(button);
   button.addEventListener('click', async () => {
-    if (state.chat !== chat || chat.stopping || !chat.pending.has(executionId)) return;
+    if (conversation.current !== chat || chat.stopping || !chat.pending.has(executionId)) return;
     button.disabled = true;
     showPendingStop([executionId], '正在停止');
     try {
       await api('/chat/' + encodeURIComponent(chat.stopId) + '/tools/' + encodeURIComponent(executionId) + '/stop',
         jsonOptions('POST', { session_id: sessionId }));
     } catch (error) {
-      if (state.chat !== chat || card.dataset.finished) return;
+      if (conversation.current !== chat || card.dataset.finished) return;
       button.disabled = false;
       if (!chat.stopping) {
         showPendingStop([executionId], '执行中');
@@ -451,6 +460,7 @@ function showApproval(data) {
   card.querySelector('p').textContent = data.tool_name + ' · ' + (data.reason || '请确认是否允许执行');
   card.querySelector('pre').textContent = JSON.stringify(data.input || {}, null, 2);
   const entry = { card, data, state: 'pending', choice: null };
+  conversation.setApprovalPending(data.approval_id, true);
   // 审批结束由后端通知；通知断开时，按钮也不会超过服务端的审批时限。
   entry.expiry = setTimeout(() => finishApproval(data.approval_id), 120000);
   state.approvals.set(data.approval_id, entry);
@@ -468,6 +478,7 @@ function finishApproval(approvalId) {
   const entry = state.approvals.get(approvalId);
   if (!entry || entry.state === 'finished') return;
   entry.state = 'finished';
+  conversation.setApprovalPending(approvalId, false);
   clearTimeout(entry.expiry);
   entry.card.remove();
   $('approval-tray').hidden = !$('approval-tray').children.length;
@@ -482,7 +493,7 @@ function finishApproval(approvalId) {
   $('activity-list').append(record);
   renderIcons(record);
   activityCount();
-  setAgentState(state.sending ? '正在处理' : '准备就绪', state.sending);
+  setAgentState(conversation.sending ? '正在处理' : '准备就绪', conversation.sending);
 }
 
 async function submitApproval(approvalId, approved) {
@@ -517,7 +528,7 @@ function addRetryButton(node, data) {
   button.title = delay ? '模型服务要求冷却' : '等待本轮结束';
   const enable = () => {
     if (!button.isConnected) return;
-    if (state.sending || Date.now() < readyAt) {
+    if (conversation.sending || Date.now() < readyAt) {
       setTimeout(enable, 500);
       return;
     }
@@ -536,7 +547,7 @@ function handleEvent(data) {
   } else if (data.type === 'text_reset' && content) content.textContent = data.text || '';
   else if (data.type === 'tool_start' || data.type === 'tool_use') {
     updateTool(data);
-    if (state.sending) setAgentState('正在执行工具', true);
+    if (conversation.sending) setAgentState('正在执行工具', true);
   } else if (data.type === 'tool_output_delta') {
     appendShellOutput(data);
   } else if (data.type === 'tool_done') {
@@ -573,9 +584,7 @@ async function requestStop(chat) {
     // 对话可能刚正常结束，由原事件流给出最终状态。
     if (!response.ok && response.status !== 404) throw new Error('停止请求失败');
   } catch (error) {
-    if (state.chat !== chat) return;
-    chat.stopping = false;
-    $('stop-btn').disabled = false;
+    if (!conversation.stopFailed(chat)) return;
     for (const id of chat.pending) {
       const button = state.tools.get(id)?.querySelector('.stop-shell');
       if (button) button.hidden = false;
@@ -587,10 +596,8 @@ async function requestStop(chat) {
 }
 
 function stopChat() {
-  const chat = state.chat;
-  if (!chat || chat.stopping) return;
-  chat.stopping = true;
-  $('stop-btn').disabled = true;
+  const chat = conversation.current;
+  if (!conversation.requestStop(chat)) return;
   setAgentState('正在停止', true);
   showPendingStop(chat.pending, '正在停止');
   for (const id of chat.pending) {
@@ -602,7 +609,7 @@ function stopChat() {
 
 async function send(recoveryId = null) {
   const prompt = $('prompt-input').value.trim();
-  if ((!prompt && !recoveryId) || state.sending) return;
+  if ((!prompt && !recoveryId) || conversation.sending) return;
   const mode = $('analysis-mode').checked ? 'analysis' : 'default';
   const payload = recoveryId ? { recovery_id: recoveryId } : { prompt, mode };
   if (!recoveryId && mode === 'analysis') {
@@ -614,13 +621,7 @@ async function send(recoveryId = null) {
   }
   const readyButtons = document.querySelectorAll('.retry-request:not(:disabled)');
   readyButtons.forEach(button => { button.disabled = true; });
-  state.sending = true;
-  const chat = { controller: new AbortController(), stopId: null, stopping: false, pending: new Set() };
-  state.chat = chat;
-  $('send-btn').disabled = true;
-  $('analysis-mode').disabled = true;
-  $('analysis-dimensions').disabled = true;
-  $('stop-btn').hidden = false;
+  const chat = conversation.begin(new AbortController());
   if (!recoveryId) $('prompt-input').value = '';
   openAssistant();
   setTab('conversation');
@@ -629,24 +630,16 @@ async function send(recoveryId = null) {
   const assistant = state.assistant;
   scrollChat(true);
   setAgentState('正在思考', true);
-  let streamFailed = false;
-  let receivedDone = false;
   const consume = event => {
-    if (event.type === 'error') streamFailed = true;
+    conversation.observe(chat, event);
     if (event.type === 'chat_started') {
-      chat.stopId = event.stop_id;
       if (chat.stopping) void requestStop(chat);
-    } else if (event.type === 'tool_start') {
-      chat.pending.add(event.execution_id);
-    } else if (event.type === 'tool_done') {
-      chat.pending.delete(event.execution_id);
     } else if (event.type === 'chat_stopped') {
-      receivedDone = true;
       const unconfirmed = event.unconfirmed_execution_ids;
       showPendingStop(unconfirmed, '终止未确认');
       appendMessage('system', unconfirmed.length ? '本轮已取消，部分工具终止未确认。' : '本轮已取消。',
         unconfirmed.length ? 'error' : '');
-    } else if (event.type === 'done') receivedDone = true;
+    }
     handleEvent(event);
     if (event.type === 'tool_start') {
       if (chat.stopId && event.stoppable) addShellStop(chat, event.execution_id);
@@ -660,7 +653,7 @@ async function send(recoveryId = null) {
     });
     if (!response.ok) {
       const error = await response.json().catch(() => null);
-      streamFailed = true;
+      conversation.observe(chat, { type: 'error' });
       appendMessage('system', error?.detail || '聊天请求失败（' + response.status + '）', 'error');
       return;
     }
@@ -670,27 +663,22 @@ async function send(recoveryId = null) {
     }
     document.querySelectorAll('.retry-request').forEach(button => button.remove());
     await readSseEvents(response.body, consume);
-    if (!receivedDone && !streamFailed) throw new Error('响应提前中断，请重试或检查连接。');
+    if (!chat.receivedDone && !chat.streamFailed) throw new Error('响应提前中断，请重试或检查连接。');
   } catch (error) {
-    streamFailed = true;
+    conversation.observe(chat, { type: 'error' });
     if (!state.closing) {
       showPendingStop(chat.pending, '终止未确认');
       appendMessage('system', '连接出现问题：' + error.message, 'error');
     }
   } finally {
     // 后端分别结束每项审批；主对话结束不能移除后台队友仍在等待的审批。
+    const failed = chat.streamFailed;
     for (const id of chat.pending) state.tools.get(id)?.querySelector('.stop-shell')?.remove();
     finishAssistant(assistant);
     state.assistant = null;
-    state.sending = false;
-    state.chat = null;
+    conversation.finish(chat, failed);
     readyButtons.forEach(button => { button.disabled = false; });
-    $('send-btn').disabled = false;
-    $('analysis-mode').disabled = false;
-    $('analysis-dimensions').disabled = false;
-    $('stop-btn').hidden = true;
-    $('stop-btn').disabled = false;
-    setAgentState(streamFailed ? '本轮已结束' : '准备就绪');
+    setAgentState(failed ? '本轮已结束' : '准备就绪');
     await refreshWorkspace(true);
     scrollChat();
   }
@@ -772,7 +760,7 @@ window.addEventListener('pagehide', () => {
   state.closing = true;
   clearTimeout(state.reconnect);
   clearTimeout(state.poll);
-  state.chat?.controller.abort();
+  conversation.current?.controller.abort();
   state.ws?.close();
 });
 
