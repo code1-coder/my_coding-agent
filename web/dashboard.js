@@ -1,7 +1,7 @@
 import { renderIcons } from './icons.js';
 import { api, jsonOptions } from './transport/http.js';
 import { readSseEvents } from './transport/sse.js';
-import { ConversationState } from './conversation/index.js';
+import { ConversationState, describeConversationNotice } from './conversation/index.js';
 import { createTaskBoard } from './tasks/board.js';
 import { createWorkspaceRefresh } from './workspace/refresh.js';
 
@@ -344,16 +344,15 @@ async function submitApproval(approvalId, approved) {
   }
 }
 
-function addRetryButton(node, data) {
+function addRetryButton(node, { id, label, delay }) {
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'button secondary retry-request';
   const icon = document.createElement('i');
   icon.dataset.icon = 'refresh-cw';
-  button.append(icon, document.createTextNode(data.delivery_status === 'partial' ? '继续处理待查事项' : '重试本次请求'));
+  button.append(icon, document.createTextNode(label));
   node.append(button);
   renderIcons(node);
-  const delay = Math.max(0, data.retry_after_seconds || 0);
   const readyAt = Date.now() + delay * 1000;
   button.disabled = true;
   button.title = delay ? '模型服务要求冷却' : '等待本轮结束';
@@ -367,7 +366,16 @@ function addRetryButton(node, data) {
     button.title = '';
   };
   enable();
-  button.addEventListener('click', () => send(data.recovery_id));
+  button.addEventListener('click', () => send(id));
+}
+
+function showConversationNotice(notice, content) {
+  const node = appendMessage('system', notice.text, notice.variant);
+  if (notice.partialOutput && content?.textContent) {
+    state.assistant.querySelector('.role').append('（输出未完成）');
+  }
+  if (notice.agentLabel) setAgentState(notice.agentLabel, true);
+  if (notice.retry) addRetryButton(node, notice.retry);
 }
 
 function handleEvent(data) {
@@ -383,28 +391,12 @@ function handleEvent(data) {
     appendShellOutput(data);
   } else if (data.type === 'tool_done') {
     updateTool(data, true);
-  } else if (data.type === 'analysis_progress') {
-    appendMessage('system', `分析检查点 · 剩余 ${data.remaining_batches} 个读取批次\n${data.text}`);
-  } else if (data.type === 'iteration_budget_warning') {
-    appendMessage('system', data.text);
-  } else if (data.type === 'done' && data.delivery_status === 'partial' && data.budget) {
-    const { iterations_used: used, iteration_limit: limit, tool_batches: batches, tool_results: counts } = data.budget;
-    const node = appendMessage('system', `部分交付 · ${data.stop_reason}\n轮次 ${used}/${limit}，工具批次 ${batches}，` +
-      `成功 ${counts.succeeded}，失败 ${counts.failed}，终止未确认 ${counts.termination_unconfirmed}` +
-      (data.recovery_blocked ? '\n' + data.recovery_blocked : ''));
-    if (data.recovery_id) addRetryButton(node, data);
-  } else if (data.type === 'memory_saved') {
-    appendMessage('system', '已将 ' + data.count + ' 条信息保存到项目记忆。', 'success');
-  } else if (data.type === 'warning' || data.type === 'error') {
-    const node = appendMessage('system', data.text || data.message || '执行出现问题，请重试。', data.type === 'error' ? 'error' : '');
-    if (data.partial_output && content?.textContent) {
-      state.assistant.querySelector('.role').append('（输出未完成）');
-    }
-    if (data.phase === 'retry_wait') setAgentState('等待重试', true);
-    if (data.phase === 'requesting') setAgentState('正在请求模型', true);
-    if (data.recovery_id) addRetryButton(node, data);
   } else if (data.type === 'approval_required') showApproval(data);
   else if (data.type === 'approval_finished') finishApproval(data.approval_id);
+  else {
+    const notice = describeConversationNotice(data);
+    if (notice) showConversationNotice(notice, content);
+  }
   scrollChat();
 }
 

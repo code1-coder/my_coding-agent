@@ -347,13 +347,13 @@ deny_list:                 # bash 命令的硬阻止子串，可按需补充
 | `src/coding_agent_cli/` | 命令行入口 |
 | `web/` | 原生浏览器工作台，`dashboard.js` 负责页面入口与事件接线，`icons.js` 加载本地图标 |
 | `web/transport/` | 浏览器传输模块，包含 JSON 请求与 SSE 事件解码 |
-| `web/conversation/` | 浏览器对话状态模块，管理运行终态、审批等待及停止状态 |
+| `web/conversation/` | 浏览器对话模块：`state.js` 管理轮次、审批与停止状态，`notices.js` 将服务端事件转成提示和续接信息 |
 | `web/tasks/` | 任务看板模块，负责展示、筛选、任务详情和操作 |
 | `web/workspace/` | 工作区刷新模块，合并刷新请求并更新变化的快照 |
 | `skills/` | 项目技能说明 |
 | `tests/`、`examples/` | 测试与演示脚本 |
 | `tests/web/transport/` | 浏览器传输模块的 Node.js 测试 |
-| `tests/web/conversation/` | 浏览器对话状态模块的 Node.js 测试 |
+| `tests/web/conversation/` | 浏览器对话状态和事件提示的 Node.js 测试 |
 | `tests/web/workspace/` | 工作区刷新模块的 Node.js 测试 |
 | `config.example.yaml`、`.env.example` | 可提交的配置模板；复制为本地配置后使用 |
 | `.github/workflows/tests.yml` | GitHub Actions 自动测试 |
