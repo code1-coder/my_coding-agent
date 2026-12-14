@@ -406,8 +406,7 @@ class AgentRuntime:
 
         async def load_memory():
             nonlocal relevant
-            async with self.workspace_lock:
-                relevant = await self.memory.select_and_load(self.messages)
+            relevant = await self.memory.select_and_load(self.messages, workspace_lock=self.workspace_lock)
 
         if analysis is None:
             try:
@@ -495,8 +494,7 @@ class AgentRuntime:
         deadline = TurnDeadline(self.cfg.turn_timeout, self.cfg.final_answer_timeout)
         try:
             async with asyncio.timeout_at(deadline.work_deadline) as loading:
-                async with self.workspace_lock:
-                    relevant = await self.memory.select_and_load(messages)
+                relevant = await self.memory.select_and_load(messages, workspace_lock=self.workspace_lock)
         except TimeoutError:
             if not loading.expired():
                 raise

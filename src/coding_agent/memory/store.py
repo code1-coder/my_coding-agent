@@ -41,6 +41,9 @@ import json
 import logging
 import re
 import time
+from asyncio import Lock
+from collections.abc import Iterator
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Awaitable
 
@@ -188,20 +191,21 @@ class MemoryStore:
 
     def list_files(self) -> list[dict[str, Any]]:
         """返回 ``[{filename, name, description, type, body}, ...]``。"""
-        result: list[dict[str, Any]] = []
+        return [entry for entry, _ in self._read_entries()]
+
+    def _read_entries(self) -> Iterator[tuple[dict[str, Any], str]]:
         for f in sorted(self._mem_dir.glob("*.md")):
             if f.name == MEMORY_INDEX_NAME:
                 continue
             raw = f.read_text(encoding="utf-8")
             meta, body = _parse_frontmatter(raw)
-            result.append({
+            yield {
                 "filename": f.name,
                 "name": meta.get("name", f.stem),
                 "description": str(meta.get("description", "")),
                 "type": str(meta.get("type", "user")),
                 "body": body,
-            })
-        return result
+            }, raw
 
     @property
     def file_count(self) -> int:
@@ -233,6 +237,8 @@ class MemoryStore:
     async def select_and_load(
         self,
         messages: list[dict[str, Any]],
+        *,
+        workspace_lock: Lock | None = None,
     ) -> str:
         """返回用于注入上下文的相关记忆内容。
 
@@ -240,16 +246,31 @@ class MemoryStore:
         2. 从 *messages* 中提取最近的用户文本（≤ 2000 字符）。
         3. 请求 LLM 选择相关索引 → 返回 JSON 数组。
         4. 模型选中空数组时不注入记忆；没有有效选择时回退到关键词匹配。
-        5. 读取选中的文件并返回拼接后的内容。
+        5. 仅注入仍与选择快照一致的记忆。提供工作区锁时，只在读盘和校验期间持有。
         """
-        files = self.list_files()
-        if not files:
-            return ""
-
         recent = _extract_recent_user_text(messages, max_chars=2000)
         if not recent.strip():
             return ""
 
+        lock = workspace_lock if workspace_lock is not None else nullcontext()
+        async with lock:
+            entries = list(self._read_entries())
+        if not entries:
+            return ""
+
+        selected = await self._select_filenames(recent, [entry for entry, _ in entries])
+        if not selected:
+            return ""
+
+        # 模型选择的是快照中的条目。同名文件被重写时，旧选择也不能用于新内容。
+        snapshot = {entry["filename"]: raw for entry, raw in entries}
+        async with lock:
+            contents = [raw for name in selected if (raw := snapshot[name]) and raw == self.read_file(name)]
+        if not contents:
+            return ""
+        return "\n\n".join(["<relevant_memories>", *contents, "</relevant_memories>"])
+
+    async def _select_filenames(self, recent: str, files: list[dict[str, Any]]) -> list[str]:
         selected: list[str] = []
 
         if self.summarize is not None:
@@ -279,7 +300,7 @@ class MemoryStore:
             else:
                 indices = _parse_selection(resp)
                 if indices == []:
-                    return ""
+                    return []
                 for idx in indices or ():
                     if isinstance(idx, int) and 0 <= idx < len(files):
                         selected.append(files[idx]["filename"])
@@ -299,17 +320,7 @@ class MemoryStore:
                     if len(selected) >= self.select_max_items:
                         break
 
-        if not selected:
-            return ""
-
-        # ── 加载文件 ──────────────────────────────────────
-        parts: list[str] = ["<relevant_memories>"]
-        for filename in selected:
-            content = self.read_file(filename)
-            if content:
-                parts.append(content)
-        parts.append("</relevant_memories>")
-        return "\n\n".join(parts)
+        return selected
 
     # ── 阶段 2：提取新记忆 ─────────────────────────────────
 

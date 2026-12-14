@@ -95,6 +95,63 @@ async def collect(runtime, prompt="开始", **kwargs):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_first", [False, True])
+async def test_slow_memory_selection_allows_peer_to_save_without_using_stale_memory(tmp_path, cancel_first):
+    selecting = asyncio.Event()
+    release = asyncio.Event()
+    selection_finished = asyncio.Event()
+
+    class SlowSelection(ScriptedProvider):
+        async def create_message(self, messages, tools=None, **options):
+            if tools is None and "记忆目录:" in messages[0]["content"]:
+                selecting.set()
+                try:
+                    await release.wait()
+                finally:
+                    selection_finished.set()
+            return await super().create_message(messages, tools=tools, **options)
+
+    slow = SlowSelection([text_response()], maintenance=lambda prompt: "[0, 1]" if "记忆目录:" in prompt else "[]")
+    new_memory = json.dumps([{
+        "name": "a-preference", "type": "user", "description": "preference", "body": "并发更新的偏好",
+    }])
+    fast = ScriptedProvider([text_response()], maintenance=lambda prompt: "[]" if "记忆目录:" in prompt else new_memory)
+    cfg = Config(workdir=str(tmp_path))
+    lock = asyncio.Lock()
+    async with (
+        AgentRuntime(cfg, provider=slow, session_id="slow", workspace_lock=lock) as a,
+        AgentRuntime(cfg, provider=fast, session_id="fast", workspace_lock=lock) as b,
+    ):
+        a.memory.write_file("a-preference", "user", "preference", "过期偏好")
+        a.memory.write_file("b-fact", "project", "fact", "稳定事实")
+        first = asyncio.create_task(collect(a, stream=False))
+        try:
+            await asyncio.wait_for(selecting.wait(), 3)
+            # A 的选择请求没有返回时，B 必须能完成交付并写入同一工作区。
+            events = await asyncio.wait_for(collect(b, stream=False), 3)
+            assert events[-1].type == "done" and any(event.type == "memory_saved" for event in events)
+            assert not selection_finished.is_set()
+            if cancel_first:
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+                assert selection_finished.is_set()
+                assert not a.turn_lock.locked()
+            else:
+                release.set()
+                assert (await asyncio.wait_for(first, 3))[-1].type == "done"
+                system = next(call["system"] for call in slow.calls if call["tools"] is not None)
+                assert "过期偏好" not in system and "并发更新的偏好" not in system
+                assert "稳定事实" in system
+            assert not lock.locked()
+            assert "并发更新的偏好" in a.memory.read_file("a-preference.md")
+        finally:
+            if not first.done():
+                first.cancel()
+                await asyncio.gather(first, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_turn_timeout_preserves_completed_tool_and_cancels_approval(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
