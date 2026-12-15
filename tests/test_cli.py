@@ -675,10 +675,12 @@ def test_chat_handles_empty_or_invalid_memory_output(provider, tmp_path, respons
 
 
 def test_chat_reports_memory_write_failure(provider, monkeypatch):
-    async def fail_write(self, messages):
+    provider.memory_response = lambda _: _name_memory("李华")
+
+    def fail_write(self, name, mem_type, description, body):
         raise PermissionError("记忆目录只读")
 
-    monkeypatch.setattr(MemoryStore, "extract", fail_write)
+    monkeypatch.setattr(MemoryStore, "write_file", fail_write)
     result = CliRunner().invoke(main.cli, ["chat"], input="你好\nexit\n")
     assert result.exit_code == 0, result.exception
     assert "[记忆] 写入失败" in result.output

@@ -453,10 +453,9 @@ class AgentRuntime:
 
             async def save_memory():
                 nonlocal saved
-                async with self.workspace_lock:
-                    saved = await self.memory.extract(snapshot)
-                    if saved:
-                        await self.memory.consolidate()
+                saved = await self.memory.extract(snapshot, workspace_lock=self.workspace_lock)
+                if saved:
+                    await self.memory.consolidate(workspace_lock=self.workspace_lock)
 
             async with aclosing(loop.wait_events(save_memory, "提取和保存记忆", budget=budget)) as events:
                 while (event := await deadline.advance(events)) is not None:

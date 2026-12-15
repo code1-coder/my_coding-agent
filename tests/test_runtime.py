@@ -152,6 +152,73 @@ async def test_slow_memory_selection_allows_peer_to_save_without_using_stale_mem
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["extract", "consolidate"])
+async def test_slow_memory_maintenance_preserves_newer_writes(tmp_path, phase):
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+
+    def memories(*items):
+        return json.dumps([
+            {"name": name, "type": "user", "description": "合成记忆", "body": body}
+            for name, body in items
+        ])
+
+    class SlowMaintenance(ScriptedProvider):
+        async def create_message(self, messages, tools=None, **options):
+            if tools is None:
+                prompt = messages[0]["content"]
+                operation = (
+                    "extract" if prompt.startswith("从此对话中提取") else
+                    "consolidate" if prompt.startswith("合并以下记忆文件") else "select"
+                )
+                if operation == phase:
+                    waiting.set()
+                    await release.wait()
+                    return text_response(memories(("preference", "旧提案"), ("old-only", "应跳过的条目")))
+                if operation == "extract":
+                    return text_response(memories(("from-a", "合并前已保存")))
+            return await super().create_message(messages, tools=tools, **options)
+
+    fast = ScriptedProvider([text_response()], maintenance=lambda prompt: (
+        memories(("preference", "新的偏好"), ("keep", "更新后仍需保留"))
+        if prompt.startswith("从此对话中提取") else "[]"
+    ))
+    cfg = Config(workdir=str(tmp_path))
+    lock = asyncio.Lock()
+    async with (
+        AgentRuntime(cfg, provider=SlowMaintenance([text_response()]), workspace_lock=lock) as a,
+        AgentRuntime(cfg, provider=fast, workspace_lock=lock) as b,
+    ):
+        a.memory.consolidate_threshold = 1
+        a.memory.write_file("preference", "user", "偏好", "原偏好")
+        a.memory.write_file("keep", "user", "保留项", "原保留内容")
+        first = asyncio.create_task(collect(a, stream=False))
+        try:
+            await asyncio.wait_for(waiting.wait(), 3)
+            second = await asyncio.wait_for(collect(b, stream=False), 3)
+            assert second[-1].type == "done"
+            assert [e.data["count"] for e in second if e.type == "memory_saved"] == [2]
+            assert not first.done()
+            release.set()
+            events = await asyncio.wait_for(first, 3)
+        finally:
+            if not first.done():
+                first.cancel()
+                await asyncio.gather(first, return_exceptions=True)
+
+        assert events[-1].type == "done"
+        assert [e.data["count"] for e in events if e.type == "memory_saved"] == (
+            [1] if phase == "consolidate" else []
+        )
+        expected = {"preference": "新的偏好", "keep": "更新后仍需保留"}
+        if phase == "consolidate":
+            expected["from-a"] = "合并前已保存"
+        assert {m["name"]: m["body"] for m in a.memory.list_files()} == expected
+        index = a.memory.read_index()
+        assert "old-only.md" not in index and all(f"({name}.md)" in index for name in expected)
+
+
+@pytest.mark.asyncio
 async def test_turn_timeout_preserves_completed_tool_and_cancels_approval(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()

@@ -40,7 +40,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import time
 from asyncio import Lock
 from collections.abc import Iterator
 from contextlib import nullcontext
@@ -193,11 +192,13 @@ class MemoryStore:
         """返回 ``[{filename, name, description, type, body}, ...]``。"""
         return [entry for entry, _ in self._read_entries()]
 
-    def _read_entries(self) -> Iterator[tuple[dict[str, Any], str]]:
+    def _read_memory_files(self) -> Iterator[tuple[Path, str]]:
         for f in sorted(self._mem_dir.glob("*.md")):
-            if f.name == MEMORY_INDEX_NAME:
-                continue
-            raw = f.read_text(encoding="utf-8")
+            if f.name != MEMORY_INDEX_NAME:
+                yield f, f.read_text(encoding="utf-8")
+
+    def _read_entries(self) -> Iterator[tuple[dict[str, Any], str]]:
+        for f, raw in self._read_memory_files():
             meta, body = _parse_frontmatter(raw)
             yield {
                 "filename": f.name,
@@ -324,7 +325,12 @@ class MemoryStore:
 
     # ── 阶段 2：提取新记忆 ─────────────────────────────────
 
-    async def extract(self, messages: list[dict[str, Any]]) -> int:
+    async def extract(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        workspace_lock: Lock | None = None,
+    ) -> int:
         """扫描 *messages* 寻找新记忆。返回写入的数量。
 
         *messages* 应为 **压缩前** 的快照，以便 LLM
@@ -332,6 +338,7 @@ class MemoryStore:
 
         模型返回的有效记录会写入记忆文件并重建索引；未能解析响应或
         生成摘要失败时返回 0，不向对话消息列表追加内容。
+        等待模型期间记忆有变化时，放弃基于旧快照的整批提案。
         """
         if self.summarize is None:
             return 0
@@ -341,7 +348,11 @@ class MemoryStore:
         if not dialogue.strip():
             return 0
 
-        existing = self.list_files()
+        lock = workspace_lock if workspace_lock is not None else nullcontext()
+        async with lock:
+            entries = list(self._read_entries())
+        existing = [entry for entry, _ in entries]
+        snapshot = {entry["filename"]: raw for entry, raw in entries}
         existing_desc = (
             "\n".join(f"- {m['name']}: {m['description']}" for m in existing)
         ) if existing else "(无)"
@@ -374,30 +385,31 @@ class MemoryStore:
             logger.exception("记忆提取失败")
             return 0
 
-        count = 0
-        for mem in items:
-            if not isinstance(mem, dict):
-                continue
-            if any(not isinstance(mem.get(key), str) or not mem[key].strip()
-                   for key in ("name", "description", "body")):
-                continue
-            name = str(mem.get("name", f"memory_{int(time.time())}"))
-            mem_type = str(mem.get("type", "user"))
-            desc = str(mem.get("description", ""))
-            body = str(mem.get("body", ""))
-            if desc and body:
-                self.write_file(name, mem_type, desc, body)
-                count += 1
+        valid = [mem for mem in items if isinstance(mem, dict) and all(
+            isinstance(mem.get(key), str) and mem[key].strip()
+            for key in ("name", "description", "body")
+        )]
+        if not valid:
+            return 0
 
-        if count:
-            logger.info("提取了 %d 条新记忆", count)
-        return count
+        async with lock:
+            # 模型根据完整目录判断复用或新增，即使修改的是其他文件，旧提案也可能失效。
+            if snapshot != {path.name: raw for path, raw in self._read_memory_files()}:
+                return 0
+            for mem in valid:
+                self.write_file(mem["name"], str(mem.get("type", "user")), mem["description"], mem["body"])
+
+        logger.info("提取了 %d 条新记忆", len(valid))
+        return len(valid)
 
     # ── 阶段 3：合并 ────────────────────────────────────────
 
-    async def consolidate(self) -> int:
+    async def consolidate(self, *, workspace_lock: Lock | None = None) -> int:
         """记忆数 ≥ 阈值时合并 / 清理记忆。返回最终数量。"""
-        files = self.list_files()
+        lock = workspace_lock if workspace_lock is not None else nullcontext()
+        async with lock:
+            entries = list(self._read_entries())
+        files = [entry for entry, _ in entries]
         if len(files) < self.consolidate_threshold:
             return len(files)
 
@@ -409,6 +421,7 @@ class MemoryStore:
             )
             return len(files)
 
+        snapshot = {entry["filename"]: raw for entry, raw in entries}
         catalog = "\n\n".join(
             f"## {f['filename']}\nname: {f['name']}\n"
             f"type: {f['type']}\ndescription: {f['description']}\n"
@@ -445,21 +458,20 @@ class MemoryStore:
         ):
             return len(files)
 
-        # 新集合全部写入成功后，才移除已被替代的旧文件。
-        written = set()
-        for mem in items:
-            name = str(mem.get("name", f"memory_{int(time.time())}"))
-            mem_type = str(mem.get("type", "user"))
-            desc = str(mem.get("description", ""))
-            body = str(mem.get("body", ""))
-            if desc and body:
-                written.add(self.write_file(name, mem_type, desc, body).name)
-        for old in files:
-            if old["filename"] not in written:
-                (self._mem_dir / old["filename"]).unlink(missing_ok=True)
-        self._rebuild_index()
-
-        final = self.file_count
+        async with lock:
+            current = {path.name: raw for path, raw in self._read_memory_files()}
+            if snapshot != current:
+                return len(current)
+            # 校验与落盘共用一次持锁。新集合全部写入成功后，才移除被替代的旧文件。
+            written = {
+                self.write_file(mem["name"], str(mem.get("type", "user")), mem["description"], mem["body"]).name
+                for mem in items
+            }
+            for filename in snapshot:
+                if filename not in written:
+                    (self._mem_dir / filename).unlink(missing_ok=True)
+            self._rebuild_index()
+            final = self.file_count
         logger.info("合并记忆 %d → %d 条", len(files), final)
         return final
 
