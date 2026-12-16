@@ -141,6 +141,66 @@ async def test_bash_stops_real_process_tree(tmp_path, mode):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_during_cleanup, confirm", [(True, True), (True, False), (False, False)])
+async def test_bash_preserves_cancellation_during_timeout_cleanup(tmp_path, monkeypatch, cancel_during_cleanup, confirm):
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+    wait = asyncio.subprocess.Process.wait
+
+    async def delayed_wait(process):
+        exit_code = await wait(process)
+        waiting.set()
+        await release.wait()
+        if not confirm:
+            raise OSError("Process wait confirmation unavailable")
+        return exit_code
+
+    monkeypatch.setattr(asyncio.subprocess.Process, "wait", delayed_wait)
+    script = tmp_path / "long_running.py"
+    script.write_text(
+        "import os, pathlib, time\n"
+        "pathlib.Path('command.pid').write_text(str(os.getpid()))\n"
+        "print('command started', flush=True)\n"
+        "time.sleep(30)\n", encoding="utf-8",
+    )
+    registry = ToolRegistry()
+    registry.register_tool(BashTool(tmp_path, timeout_seconds=2))
+    task = asyncio.create_task(registry.dispatch("bash", {"command": f'"{sys.executable}" "{script}"'}))
+    try:
+        # 命令只会在超时终止后进入回收等待。暂停确认，稳定地在该窗口取消。
+        await asyncio.wait_for(waiting.wait(), 10)
+        pid = int((tmp_path / "command.pid").read_text())
+        if cancel_during_cleanup:
+            assert task.cancel()
+            await asyncio.sleep(0)
+            assert task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError) as cancelled:
+                await asyncio.wait_for(task, 10)
+            assert task.cancelled()
+            result = cancelled.value.result
+        else:
+            release.set()
+            result = await asyncio.wait_for(task, 10)
+
+        assert result.execution["timed_out"] is True
+        assert result.execution["cancelled"] is confirm
+        assert result.execution["termination_confirmed"] is confirm
+        assert result.execution["failure_stage"] == ("cancelled" if confirm else "cleanup")
+        assert result.execution["stdout"].strip() == "command started"
+        assert not _process_running(pid)
+        if not confirm:
+            assert "Process wait confirmation unavailable" in result.error
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_bash_cancel_during_process_creation(tmp_path, monkeypatch):
     factory_name = "create_subprocess_exec"
     original = getattr(asyncio, factory_name)
@@ -242,6 +302,37 @@ async def test_bash_stops_detached_descendants_with_redirected_output(tmp_path, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform not in ("win32", "linux"), reason="需要进程树监管")
+async def test_bash_normal_exit_waits_for_detached_child(tmp_path):
+    script = tmp_path / "normal_exit.py"
+    script.write_text(
+        "import os, pathlib, subprocess, sys, time\n"
+        "if len(sys.argv) == 1:\n"
+        "    pathlib.Path('parent.pid').write_text(str(os.getpid()))\n"
+        "    subprocess.Popen([sys.executable, __file__, 'child'], stdin=subprocess.DEVNULL,\n"
+        "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+        "                     start_new_session=os.name != 'nt')\n"
+        "    sys.exit(17)\n"
+        "pathlib.Path('ready').write_text(str(os.getpid()))\n"
+        "while not pathlib.Path('release').exists(): time.sleep(0.01)\n"
+        "pathlib.Path('finished').touch()\n", encoding="utf-8",
+    )
+    task = asyncio.create_task(BashTool(tmp_path).aexecute(f'"{sys.executable}" "{script}"'))
+    try:
+        async with asyncio.timeout(10):
+            while not (tmp_path / "ready").exists() or _process_running(int((tmp_path / "parent.pid").read_text())):
+                await asyncio.sleep(0.01)
+        assert not task.done()
+    finally:
+        (tmp_path / "release").touch()
+        result = await asyncio.wait_for(task, 10)
+    assert (tmp_path / "finished").exists()
+    assert not _process_running(int((tmp_path / "ready").read_text()))
+    assert result.execution["exit_code"] == 17
+    assert result.execution["termination_confirmed"] is True
+
+
+@pytest.mark.asyncio
 async def test_bash_refuses_unverified_platform_before_launch(tmp_path, monkeypatch):
     if os.name == "nt":
         pytest.skip("Unix platform guard")
@@ -331,6 +422,24 @@ def test_bash_preserves_exit_code_and_output(tmp_path):
     assert result.execution["timed_out"] is False
     assert result.execution["truncated"] is False
     assert result.to_dict()["is_error"] is True
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows native exit codes")
+@pytest.mark.parametrize("exit_code", [0x80000000, 0xC0000005, 0xFFFFFFFF], ids=lambda code: f"{code:#010x}")
+def test_bash_preserves_windows_native_exit_code(tmp_path, exit_code):
+    script = f"import ctypes; ctypes.windll.kernel32.ExitProcess(ctypes.c_uint32({exit_code}))"
+    command = f'"{sys.executable}" -c "{script}"'
+    direct = subprocess.run(command, shell=True, cwd=tmp_path, timeout=10)
+    assert direct.returncode == exit_code
+
+    result = BashTool(tmp_path, timeout_seconds=10).execute(command)
+
+    assert result.execution["exit_code"] == direct.returncode
+    assert result.execution["failure_stage"] == "nonzero_exit"
+    assert result.execution["termination_confirmed"] is True
+    tool_result = result.to_dict()
+    assert tool_result["is_error"] is True
+    assert json.loads(tool_result["content"])["exit_code"] == exit_code
 
 
 def test_bash_success_has_zero_exit_code(tmp_path):

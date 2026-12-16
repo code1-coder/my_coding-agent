@@ -40,9 +40,13 @@ from __future__ import annotations
 import json
 import logging
 import re
-import time
+from asyncio import Lock
+from collections.abc import Iterator
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Awaitable
+
+from coding_agent.context.recovery import is_model_request_failure
 
 try:
     import yaml as _yaml
@@ -186,20 +190,23 @@ class MemoryStore:
 
     def list_files(self) -> list[dict[str, Any]]:
         """返回 ``[{filename, name, description, type, body}, ...]``。"""
-        result: list[dict[str, Any]] = []
+        return [entry for entry, _ in self._read_entries()]
+
+    def _read_memory_files(self) -> Iterator[tuple[Path, str]]:
         for f in sorted(self._mem_dir.glob("*.md")):
-            if f.name == MEMORY_INDEX_NAME:
-                continue
-            raw = f.read_text(encoding="utf-8")
+            if f.name != MEMORY_INDEX_NAME:
+                yield f, f.read_text(encoding="utf-8")
+
+    def _read_entries(self) -> Iterator[tuple[dict[str, Any], str]]:
+        for f, raw in self._read_memory_files():
             meta, body = _parse_frontmatter(raw)
-            result.append({
+            yield {
                 "filename": f.name,
                 "name": meta.get("name", f.stem),
                 "description": str(meta.get("description", "")),
                 "type": str(meta.get("type", "user")),
                 "body": body,
-            })
-        return result
+            }, raw
 
     @property
     def file_count(self) -> int:
@@ -231,23 +238,40 @@ class MemoryStore:
     async def select_and_load(
         self,
         messages: list[dict[str, Any]],
+        *,
+        workspace_lock: Lock | None = None,
     ) -> str:
         """返回用于注入上下文的相关记忆内容。
 
         1. 构建所有已存储记忆的目录（name + description）。
         2. 从 *messages* 中提取最近的用户文本（≤ 2000 字符）。
         3. 请求 LLM 选择相关索引 → 返回 JSON 数组。
-        4. LLM 失败时回退到 name+description 的关键词匹配。
-        5. 读取选中的文件并返回拼接后的内容。
+        4. 模型选中空数组时不注入记忆；没有有效选择时回退到关键词匹配。
+        5. 仅注入仍与选择快照一致的记忆。提供工作区锁时，只在读盘和校验期间持有。
         """
-        files = self.list_files()
-        if not files:
-            return ""
-
         recent = _extract_recent_user_text(messages, max_chars=2000)
         if not recent.strip():
             return ""
 
+        lock = workspace_lock if workspace_lock is not None else nullcontext()
+        async with lock:
+            entries = list(self._read_entries())
+        if not entries:
+            return ""
+
+        selected = await self._select_filenames(recent, [entry for entry, _ in entries])
+        if not selected:
+            return ""
+
+        # 模型选择的是快照中的条目。同名文件被重写时，旧选择也不能用于新内容。
+        snapshot = {entry["filename"]: raw for entry, raw in entries}
+        async with lock:
+            contents = [raw for name in selected if (raw := snapshot[name]) and raw == self.read_file(name)]
+        if not contents:
+            return ""
+        return "\n\n".join(["<relevant_memories>", *contents, "</relevant_memories>"])
+
+    async def _select_filenames(self, recent: str, files: list[dict[str, Any]]) -> list[str]:
         selected: list[str] = []
 
         if self.summarize is not None:
@@ -269,18 +293,22 @@ class MemoryStore:
 
             try:
                 resp = await self.summarize(prompt)
-                match = re.search(r"\[.*?\]", resp.strip(), re.DOTALL)
-                if match:
-                    indices = json.loads(match.group())
-                    for idx in indices:
-                        if isinstance(idx, int) and 0 <= idx < len(files):
-                            selected.append(files[idx]["filename"])
-                            if len(selected) >= self.select_max_items:
-                                break
-            except Exception:
+            except Exception as exc:
+                # 沿用模型不可用或维护调用被 Hook 拒绝时的本地回退。
+                if not isinstance(exc, PermissionError) and not is_model_request_failure(exc):
+                    raise
                 logger.debug("LLM 记忆选择失败，回退到关键词匹配")
+            else:
+                indices = _parse_selection(resp)
+                if indices == []:
+                    return []
+                for idx in indices or ():
+                    if isinstance(idx, int) and 0 <= idx < len(files):
+                        selected.append(files[idx]["filename"])
+                        if len(selected) >= self.select_max_items:
+                            break
 
-        # ── 回退 / 补充：关键词匹配 ────────────────────────────
+        # ── 回退：关键词匹配 ─────────────────────────────────
         if not selected:
             keywords = [
                 w.lower() for w in recent.split()
@@ -293,21 +321,16 @@ class MemoryStore:
                     if len(selected) >= self.select_max_items:
                         break
 
-        if not selected:
-            return ""
-
-        # ── 加载文件 ──────────────────────────────────────
-        parts: list[str] = ["<relevant_memories>"]
-        for filename in selected:
-            content = self.read_file(filename)
-            if content:
-                parts.append(content)
-        parts.append("</relevant_memories>")
-        return "\n\n".join(parts)
+        return selected
 
     # ── 阶段 2：提取新记忆 ─────────────────────────────────
 
-    async def extract(self, messages: list[dict[str, Any]]) -> int:
+    async def extract(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        workspace_lock: Lock | None = None,
+    ) -> int:
         """扫描 *messages* 寻找新记忆。返回写入的数量。
 
         *messages* 应为 **压缩前** 的快照，以便 LLM
@@ -315,6 +338,7 @@ class MemoryStore:
 
         模型返回的有效记录会写入记忆文件并重建索引；未能解析响应或
         生成摘要失败时返回 0，不向对话消息列表追加内容。
+        等待模型期间记忆有变化时，放弃基于旧快照的整批提案。
         """
         if self.summarize is None:
             return 0
@@ -324,7 +348,11 @@ class MemoryStore:
         if not dialogue.strip():
             return 0
 
-        existing = self.list_files()
+        lock = workspace_lock if workspace_lock is not None else nullcontext()
+        async with lock:
+            entries = list(self._read_entries())
+        existing = [entry for entry, _ in entries]
+        snapshot = {entry["filename"]: raw for entry, raw in entries}
         existing_desc = (
             "\n".join(f"- {m['name']}: {m['description']}" for m in existing)
         ) if existing else "(无)"
@@ -357,30 +385,31 @@ class MemoryStore:
             logger.exception("记忆提取失败")
             return 0
 
-        count = 0
-        for mem in items:
-            if not isinstance(mem, dict):
-                continue
-            if any(not isinstance(mem.get(key), str) or not mem[key].strip()
-                   for key in ("name", "description", "body")):
-                continue
-            name = str(mem.get("name", f"memory_{int(time.time())}"))
-            mem_type = str(mem.get("type", "user"))
-            desc = str(mem.get("description", ""))
-            body = str(mem.get("body", ""))
-            if desc and body:
-                self.write_file(name, mem_type, desc, body)
-                count += 1
+        valid = [mem for mem in items if isinstance(mem, dict) and all(
+            isinstance(mem.get(key), str) and mem[key].strip()
+            for key in ("name", "description", "body")
+        )]
+        if not valid:
+            return 0
 
-        if count:
-            logger.info("提取了 %d 条新记忆", count)
-        return count
+        async with lock:
+            # 模型根据完整目录判断复用或新增，即使修改的是其他文件，旧提案也可能失效。
+            if snapshot != {path.name: raw for path, raw in self._read_memory_files()}:
+                return 0
+            for mem in valid:
+                self.write_file(mem["name"], str(mem.get("type", "user")), mem["description"], mem["body"])
+
+        logger.info("提取了 %d 条新记忆", len(valid))
+        return len(valid)
 
     # ── 阶段 3：合并 ────────────────────────────────────────
 
-    async def consolidate(self) -> int:
+    async def consolidate(self, *, workspace_lock: Lock | None = None) -> int:
         """记忆数 ≥ 阈值时合并 / 清理记忆。返回最终数量。"""
-        files = self.list_files()
+        lock = workspace_lock if workspace_lock is not None else nullcontext()
+        async with lock:
+            entries = list(self._read_entries())
+        files = [entry for entry, _ in entries]
         if len(files) < self.consolidate_threshold:
             return len(files)
 
@@ -392,6 +421,7 @@ class MemoryStore:
             )
             return len(files)
 
+        snapshot = {entry["filename"]: raw for entry, raw in entries}
         catalog = "\n\n".join(
             f"## {f['filename']}\nname: {f['name']}\n"
             f"type: {f['type']}\ndescription: {f['description']}\n"
@@ -428,21 +458,20 @@ class MemoryStore:
         ):
             return len(files)
 
-        # 新集合全部写入成功后，才移除已被替代的旧文件。
-        written = set()
-        for mem in items:
-            name = str(mem.get("name", f"memory_{int(time.time())}"))
-            mem_type = str(mem.get("type", "user"))
-            desc = str(mem.get("description", ""))
-            body = str(mem.get("body", ""))
-            if desc and body:
-                written.add(self.write_file(name, mem_type, desc, body).name)
-        for old in files:
-            if old["filename"] not in written:
-                (self._mem_dir / old["filename"]).unlink(missing_ok=True)
-        self._rebuild_index()
-
-        final = self.file_count
+        async with lock:
+            current = {path.name: raw for path, raw in self._read_memory_files()}
+            if snapshot != current:
+                return len(current)
+            # 校验与落盘共用一次持锁。新集合全部写入成功后，才移除被替代的旧文件。
+            written = {
+                self.write_file(mem["name"], str(mem.get("type", "user")), mem["description"], mem["body"]).name
+                for mem in items
+            }
+            for filename in snapshot:
+                if filename not in written:
+                    (self._mem_dir / filename).unlink(missing_ok=True)
+            self._rebuild_index()
+            final = self.file_count
         logger.info("合并记忆 %d → %d 条", len(files), final)
         return final
 
@@ -450,6 +479,25 @@ class MemoryStore:
 # ---------------------------------------------------------------------------
 #  文本辅助函数
 # ---------------------------------------------------------------------------
+
+def _parse_selection(response: str) -> list[Any] | None:
+    """提取模型的选择数组，无法解析时返回 None，与合法空数组区分。"""
+    text = response.strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL | re.IGNORECASE)
+    if fenced:
+        text = fenced.group(1)
+    match = re.search(r"\[.*?\]", text, re.DOTALL)
+    if match is None:
+        return None
+    try:
+        indices = json.loads(match.group())
+    except json.JSONDecodeError:
+        return None
+    # 兼容带说明的非空选择，但不能把无效响应中的 [] 误认成明确空选择。
+    if indices == [] and match.group() != text:
+        return None
+    return indices
+
 
 def _extract_recent_user_text(
     messages: list[dict[str, Any]], max_chars: int = 2000

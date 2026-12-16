@@ -36,8 +36,10 @@ import logging
 import re
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Literal
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +85,27 @@ class Task:
 # ---------------------------------------------------------------------------
 #  任务看板（TaskBoard）
 # ---------------------------------------------------------------------------
+
+
+@dataclass
+class ClaimResult:
+    status: Literal["claimed", "owned", "not_pending", "blocked"]
+    task: Task
+    blocked: list[str] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
+
+    def as_text(self) -> str:
+        """旧工具文本优先报告任务状态，自动认领只使用 status。"""
+        if self.status == "claimed":
+            return f"Claimed {self.task.id} ({self.task.subject})"
+        if self.task.status != "pending":
+            return f"Task {self.task.id} is {self.task.status}, cannot claim"
+        if self.status == "owned":
+            return f"Task {self.task.id} already owned by {self.task.owner}"
+        message = f"Cannot start — blocked by: {self.blocked}"
+        if self.missing:
+            message += f", missing deps: {self.missing}"
+        return message
 
 
 class TaskBoard:
@@ -174,15 +197,18 @@ class TaskBoard:
 
         缺失的依赖 → 视为阻塞（认为尚未创建）。
         """
-        task = self.get(task_id)
+        return next(self._blocking_dependencies(self.get(task_id)), None) is None
+
+    def _blocking_dependencies(self, task: Task) -> Iterator[tuple[str, bool]]:
+        """逐项返回未完成的依赖 ID，并注明文件是否缺失。"""
         for dep_id in task.blockedBy:
-            path = self._task_path(dep_id)
-            if not path.exists():
-                return False
-            dep_task = Task.from_dict(json.loads(path.read_text()))
-            if dep_task.status != "completed":
-                return False
-        return True
+            try:
+                dependency = self.get(dep_id)
+            except FileNotFoundError:
+                yield dep_id, True
+            else:
+                if dependency.status != "completed":
+                    yield dep_id, False
 
     def find_unblocked(self) -> list[str]:
         """返回依赖全部完成的 ``pending`` 任务 ID。"""
@@ -208,33 +234,29 @@ class TaskBoard:
         仅允许认领待处理、无人持有且依赖已完成的任务；成功时更新
         owner 和 status 并写回磁盘，失败时保留原状态并返回原因。
         """
+        return self.try_claim(task_id, owner).as_text()
+
+    def try_claim(self, task_id: str, owner: str) -> ClaimResult:
+        """按当前持久化状态决定归属，候选列表只是轮询时的快照。"""
         task = self.get(task_id)
-
+        if task.owner and task.status in ("pending", "in_progress"):
+            return ClaimResult("owned", task)
         if task.status != "pending":
-            return f"Task {task_id} is {task.status}, cannot claim"
+            return ClaimResult("not_pending", task)
 
-        if task.owner:
-            return f"Task {task_id} already owned by {task.owner}"
-
-        if not self.can_start(task_id):
-            deps = [
-                d for d in task.blockedBy
-                if not self._task_path(d).exists()
-                or Task.from_dict(json.loads(self._task_path(d).read_text())).status != "completed"
-            ]
-            missing = [d for d in task.blockedBy if not self._task_path(d).exists()]
-            parts: list[str] = []
-            if deps:
-                parts.append(f"blocked by: {deps}")
-            if missing:
-                parts.append(f"missing deps: {missing}")
-            return "Cannot start — " + ", ".join(parts)
+        blocked, missing = [], []
+        for dep_id, is_missing in self._blocking_dependencies(task):
+            if is_missing:
+                missing.append(dep_id)
+            blocked.append(dep_id)
+        if blocked:
+            return ClaimResult("blocked", task, blocked, missing)
 
         task.owner = owner
         task.status = "in_progress"
         self._save(task)
         logger.info("Task claimed: %s → %s (owner: %s)", task_id, task.subject, owner)
-        return f"Claimed {task.id} ({task.subject})"
+        return ClaimResult("claimed", task)
 
     def complete(self, task_id: str) -> str:
         """将 ``in_progress`` 任务标记为 → ``completed``。

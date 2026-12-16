@@ -9,7 +9,7 @@ from typing import Any, AsyncIterator
 
 import pytest
 
-from coding_agent.loop import AgentLoop, LoopEvent
+from coding_agent.loop import AgentLoop, LoopEvent, ShellExecutions
 from coding_agent.providers.base import (
     LLMProvider,
     ModelRequestError,
@@ -110,7 +110,10 @@ async def test_stops_on_end_turn():
     text_output = "".join(e.text for e in events if e.type == "text_delta")
     assert text_output == "Hello!"
     assert events[-1].type == "done"
-    assert provider.call_count == 1
+    assert events[-1].data["delivery_status"] == "answered"
+    assert not any(event.type == "tool_start" for event in events)
+    budget = events[-1].data["budget"]
+    assert (budget["iterations_used"], budget["tool_batches"]) == (1, 0)
 
 
 @pytest.mark.asyncio
@@ -181,13 +184,15 @@ async def test_concurrent_tool_execution():
     loop = AgentLoop(provider=provider, tools=[EchoTool()])
     messages: list[dict] = [{"role": "user", "content": "echo two things"}]
 
-    await _collect_events(loop, messages)
+    events = await _collect_events(loop, messages)
 
     # 两个工具结果都应存在
     results = messages[2]["content"]
     assert len(results) == 2
     contents = {r["content"] for r in results}
     assert contents == {"echo: first", "echo: second"}
+    budget = events[-1].data["budget"]
+    assert (budget["iterations_used"], budget["tool_batches"], budget["tool_results"]["succeeded"]) == (2, 1, 2)
 
 
 @pytest.mark.asyncio
@@ -233,14 +238,20 @@ async def test_max_iterations():
             stop_reason="tool_use",
         ),
     ] * 100)  # 提供足够多的预设响应
-    loop = AgentLoop(provider=provider, tools=[EchoTool()], max_iterations=3)
+    loop = AgentLoop(provider=provider, tools=[EchoTool()], max_iterations=20)
     messages: list[dict] = [{"role": "user", "content": "loop forever"}]
 
     events = await _collect_events(loop, messages)
     assert events[-1].type == "done"
-    assert provider.call_count == 4
-    assert sum(event.type == "tool_done" for event in events) == 3
+    assert provider.call_count == 21
+    results = [event for event in events if event.type == "tool_done"]
+    assert len(results) == 20
     assert events[-1].data["stop_reason"] == "max_iterations"
+    budget = events[-1].data["budget"]
+    assert budget["tool_results"]["succeeded"] == 20
+    assert [ref["execution_id"] for ref in budget["evidence"]] == [event.data["execution_id"] for event in results[-8:]]
+    assert budget["model_requests"]["counts"]["main"] == 20
+    assert len(budget["model_requests"]["recent"]) == 16
     assert "轮次上限" in events[-1].text
     assert "不能确认" in events[-1].text
 
@@ -284,7 +295,7 @@ async def test_final_summary_fallback_is_bounded_and_does_not_execute_tools(outc
                 assert tools == []
                 if outcome == "error":
                     self.call_count += 1
-                    raise RuntimeError("summary unavailable")
+                    raise ModelRequestError("summary unavailable")
             return await super().create_message(messages, tools, system, max_tokens)
 
     final = ProviderResponse(content=[], stop_reason="end_turn")
@@ -451,6 +462,51 @@ async def test_large_batch_reports_completed_tools_before_slow_tool_and_cleans_u
     finally:
         release.set()
         await events.aclose()
+
+
+@pytest.mark.asyncio
+async def test_stop_one_shell_preserves_sibling_and_request_order():
+    registry = ToolRegistry()
+    release = asyncio.Event()
+
+    @registry.register(name="bash")
+    async def controlled_shell(command: str):
+        if command != "fast":
+            await release.wait()
+        return command
+
+    names = ["keep", "stop", "fast"]
+    blocks = [{"type": "tool_use", "id": name, "name": "bash", "input": {"command": name}} for name in names]
+    provider = MockProvider([
+        ProviderResponse(content=blocks, stop_reason="tool_use"),
+        ProviderResponse(content=[{"type": "text", "text": "完成"}], stop_reason="end_turn"),
+    ])
+    handles = ShellExecutions()
+    messages = [{"role": "user", "content": "执行三条命令"}]
+    events = AgentLoop(provider, [], registry=registry, shell_executions=handles).run(messages)
+    try:
+        async with asyncio.timeout(5):
+            starts = [await anext(events) for _ in names]
+            assert all(event.type == "tool_start" and event.data["stoppable"] for event in starts)
+            ids = {event.tool_id: event.data["execution_id"] for event in starts}
+            fast = await anext(events)
+            assert (fast.type, fast.tool_id, fast.tool_output) == ("tool_done", "fast", "fast")
+            assert handles.request_stop(ids["stop"])
+            stopped = await anext(events)
+            assert (stopped.type, stopped.tool_id, stopped.data["is_error"]) == ("tool_done", "stop", True)
+            assert not handles.request_stop(ids["stop"])
+            release.set()
+            rest = [event async for event in events]
+            assert [(e.tool_id, e.tool_output) for e in rest if e.type == "tool_done"] == [("keep", "keep")]
+            assert rest[-1].type == "done"
+    finally:
+        release.set()
+        await events.aclose()
+
+    results = messages[2]["content"]
+    assert [item["tool_use_id"] for item in results] == names
+    assert [bool(item.get("is_error")) for item in results] == [False, True, False]
+    assert not any(handles.request_stop(handle) for handle in ids.values())
 
 
 @pytest.mark.asyncio

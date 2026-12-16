@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+from contextlib import aclosing
 from copy import deepcopy
 from unittest.mock import AsyncMock
 
@@ -16,6 +17,32 @@ from coding_agent.config import Config
 from coding_agent.hooks.bus import EventBus, EventType
 from coding_agent.providers.base import LLMProvider, ModelRequestError, ProviderResponse, StreamEvent
 from coding_agent.runtime import AgentRuntime, RetryUnavailable
+
+
+def test_execution_package_preserves_public_imports():
+    from coding_agent import AgentLoop as RootLoop, AgentRuntime as RootRuntime, LoopEvent as RootEvent
+    from coding_agent.execution import AgentLoop, AgentRuntime as ExecutionRuntime, LoopEvent
+    from coding_agent.execution.events import LoopEvent as SharedEvent
+    from coding_agent.execution.loop import LoopEvent as ExecutionLoopEvent
+    from coding_agent.execution.runtime import RetryUnavailable as ExecutionRetryUnavailable, build_provider
+    from coding_agent.loop import AgentLoop as LegacyLoop, LoopEvent as LegacyEvent
+    from coding_agent.runtime import build_provider as legacy_build_provider
+
+    assert RootRuntime is AgentRuntime is ExecutionRuntime
+    assert RootLoop is LegacyLoop is AgentLoop
+    assert RootEvent is LegacyEvent is LoopEvent is SharedEvent is ExecutionLoopEvent
+    assert RetryUnavailable is ExecutionRetryUnavailable
+    assert legacy_build_provider is build_provider
+
+
+def test_analysis_module_preserves_legacy_imports():
+    from coding_agent import loop as legacy
+    from coding_agent.execution import analysis
+    from coding_agent.execution import loop as execution_loop
+
+    for name in ("AnalysisProgress", "AnalysisEvidence", "ANALYSIS_DIMENSION_IDS", "ANALYSIS_READ_TOOLS",
+                 "resolve_analysis_dimensions"):
+        assert getattr(legacy, name) is getattr(execution_loop, name) is getattr(analysis, name)
 
 
 def model_http_error(status, headers=None, message=None):
@@ -67,6 +94,288 @@ async def collect(runtime, prompt="开始", **kwargs):
     return [event async for event in runtime.run_turn(prompt, **kwargs)]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_first", [False, True])
+async def test_slow_memory_selection_allows_peer_to_save_without_using_stale_memory(tmp_path, cancel_first):
+    selecting = asyncio.Event()
+    release = asyncio.Event()
+    selection_finished = asyncio.Event()
+
+    class SlowSelection(ScriptedProvider):
+        async def create_message(self, messages, tools=None, **options):
+            if tools is None and "记忆目录:" in messages[0]["content"]:
+                selecting.set()
+                try:
+                    await release.wait()
+                finally:
+                    selection_finished.set()
+            return await super().create_message(messages, tools=tools, **options)
+
+    slow = SlowSelection([text_response()], maintenance=lambda prompt: "[0, 1]" if "记忆目录:" in prompt else "[]")
+    new_memory = json.dumps([{
+        "name": "a-preference", "type": "user", "description": "preference", "body": "并发更新的偏好",
+    }])
+    fast = ScriptedProvider([text_response()], maintenance=lambda prompt: "[]" if "记忆目录:" in prompt else new_memory)
+    cfg = Config(workdir=str(tmp_path))
+    lock = asyncio.Lock()
+    async with (
+        AgentRuntime(cfg, provider=slow, session_id="slow", workspace_lock=lock) as a,
+        AgentRuntime(cfg, provider=fast, session_id="fast", workspace_lock=lock) as b,
+    ):
+        a.memory.write_file("a-preference", "user", "preference", "过期偏好")
+        a.memory.write_file("b-fact", "project", "fact", "稳定事实")
+        first = asyncio.create_task(collect(a, stream=False))
+        try:
+            await asyncio.wait_for(selecting.wait(), 3)
+            # A 的选择请求没有返回时，B 必须能完成交付并写入同一工作区。
+            events = await asyncio.wait_for(collect(b, stream=False), 3)
+            assert events[-1].type == "done" and any(event.type == "memory_saved" for event in events)
+            assert not selection_finished.is_set()
+            if cancel_first:
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+                assert selection_finished.is_set()
+                assert not a.turn_lock.locked()
+            else:
+                release.set()
+                assert (await asyncio.wait_for(first, 3))[-1].type == "done"
+                system = next(call["system"] for call in slow.calls if call["tools"] is not None)
+                assert "过期偏好" not in system and "并发更新的偏好" not in system
+                assert "稳定事实" in system
+            assert not lock.locked()
+            assert "并发更新的偏好" in a.memory.read_file("a-preference.md")
+        finally:
+            if not first.done():
+                first.cancel()
+                await asyncio.gather(first, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["extract", "consolidate"])
+async def test_slow_memory_maintenance_preserves_newer_writes(tmp_path, phase):
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+
+    def memories(*items):
+        return json.dumps([
+            {"name": name, "type": "user", "description": "合成记忆", "body": body}
+            for name, body in items
+        ])
+
+    class SlowMaintenance(ScriptedProvider):
+        async def create_message(self, messages, tools=None, **options):
+            if tools is None:
+                prompt = messages[0]["content"]
+                operation = (
+                    "extract" if prompt.startswith("从此对话中提取") else
+                    "consolidate" if prompt.startswith("合并以下记忆文件") else "select"
+                )
+                if operation == phase:
+                    waiting.set()
+                    await release.wait()
+                    return text_response(memories(("preference", "旧提案"), ("old-only", "应跳过的条目")))
+                if operation == "extract":
+                    return text_response(memories(("from-a", "合并前已保存")))
+            return await super().create_message(messages, tools=tools, **options)
+
+    fast = ScriptedProvider([text_response()], maintenance=lambda prompt: (
+        memories(("preference", "新的偏好"), ("keep", "更新后仍需保留"))
+        if prompt.startswith("从此对话中提取") else "[]"
+    ))
+    cfg = Config(workdir=str(tmp_path))
+    lock = asyncio.Lock()
+    async with (
+        AgentRuntime(cfg, provider=SlowMaintenance([text_response()]), workspace_lock=lock) as a,
+        AgentRuntime(cfg, provider=fast, workspace_lock=lock) as b,
+    ):
+        a.memory.consolidate_threshold = 1
+        a.memory.write_file("preference", "user", "偏好", "原偏好")
+        a.memory.write_file("keep", "user", "保留项", "原保留内容")
+        first = asyncio.create_task(collect(a, stream=False))
+        try:
+            await asyncio.wait_for(waiting.wait(), 3)
+            second = await asyncio.wait_for(collect(b, stream=False), 3)
+            assert second[-1].type == "done"
+            assert [e.data["count"] for e in second if e.type == "memory_saved"] == [2]
+            assert not first.done()
+            release.set()
+            events = await asyncio.wait_for(first, 3)
+        finally:
+            if not first.done():
+                first.cancel()
+                await asyncio.gather(first, return_exceptions=True)
+
+        assert events[-1].type == "done"
+        assert [e.data["count"] for e in events if e.type == "memory_saved"] == (
+            [1] if phase == "consolidate" else []
+        )
+        expected = {"preference": "新的偏好", "keep": "更新后仍需保留"}
+        if phase == "consolidate":
+            expected["from-a"] = "合并前已保存"
+        assert {m["name"]: m["body"] for m in a.memory.list_files()} == expected
+        index = a.memory.read_index()
+        assert "old-only.md" not in index and all(f"({name}.md)" in index for name in expected)
+
+
+@pytest.mark.asyncio
+async def test_turn_timeout_preserves_completed_tool_and_cancels_approval(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "inside.txt").write_text("已核对的证据", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("不可提前读取", encoding="utf-8")
+    approval_started = asyncio.Event()
+    approval_ended = asyncio.Event()
+    summary_cancelled = asyncio.Event()
+
+    async def approve(*_):
+        approval_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            approval_ended.set()
+
+    class Provider(ScriptedProvider):
+        async def create_message(self, messages, tools=None, **options):
+            if tools == []:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    summary_cancelled.set()
+            if tools:
+                await asyncio.sleep(0.05)
+            return await super().create_message(messages, tools=tools, **options)
+
+    provider = Provider([
+        tool_response("read_file", {"path": "inside.txt"}, "inside"),
+        tool_response("read_file", {"path": str(outside)}, "outside"),
+        text_response("下一轮可用"),
+    ])
+    cfg = Config(workdir=str(workspace), turn_timeout=0.8)
+    async with AgentRuntime(cfg, provider=provider, approval_handler=approve) as runtime:
+        events = await asyncio.wait_for(collect(runtime), 3)
+        assert approval_started.is_set() and approval_ended.is_set()
+        assert summary_cancelled.is_set()
+        done = events[-1]
+        assert (done.type, done.data["stop_reason"], done.data["delivery_status"]) == ("done", "turn_timeout", "partial")
+        budget = done.data["budget"]
+        assert budget["tool_results"]["succeeded"] == 1
+        assert budget["tool_batches"] == 2
+        assert budget["model_requests"]["counts"]["final_answer"] == 1
+        assert budget["time_limit_seconds"] == 0.8
+        assert 0 <= budget["time_remaining_seconds"] <= 0.16
+        assert "剩余事项未确认" in done.text
+        assert "本轮执行剩余时间" in provider.calls[1]["system"]
+        results = {event.tool_id: event for event in events if event.type == "tool_done"}
+        assert "已核对的证据" in results["inside"].tool_output
+        assert results["outside"].data["is_error"]
+        assert results["outside"].data["execution"]["failure_stage"] == "cancelled_before_start"
+        assert "不可提前读取" not in str(runtime.messages)
+        assert (await collect(runtime))[-1].text == "下一轮可用"
+
+
+@pytest.mark.asyncio
+async def test_turn_deadline_does_not_cancel_event_consumer(tmp_path):
+    provider = ScriptedProvider([text_response()])
+    cfg = Config(workdir=str(tmp_path), turn_timeout=0.15)
+    async with AgentRuntime(cfg, provider=provider) as runtime:
+        async with aclosing(runtime.run_turn("开始")) as events:
+            assert (await anext(events)).type == "text_delta"
+            await asyncio.sleep(0.2)
+            tail = [event async for event in events]
+
+    assert tail[-1].data["stop_reason"] == "turn_timeout"
+    assert tail[-1].data["delivery_status"] == "partial"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_turn_timeout_cancels_provider_and_uses_reserved_time_to_summarize(tmp_path, stream):
+    main_ended = asyncio.Event()
+
+    class Provider(ScriptedProvider):
+        async def create_message(self, messages, tools=None, **options):
+            if tools:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    main_ended.set()
+            if tools == []:
+                assert main_ended.is_set()
+            return await super().create_message(messages, tools=tools, **options)
+
+    cfg = Config(workdir=str(tmp_path), turn_timeout=0.6, model_timeout=2)
+    async with AgentRuntime(cfg, provider=Provider([text_response("仍需继续核对")])) as runtime:
+        events = await asyncio.wait_for(collect(runtime, stream=stream), 3)
+
+    done = events[-1]
+    assert (done.type, done.data["stop_reason"], done.data["delivery_status"]) == ("done", "turn_timeout", "partial")
+    assert done.data["final_answer_generated"] is True
+    assert "仍需继续核对" in done.text
+    assert not any(event.type == "error" for event in events)
+    assert done.data["recovery_id"]
+
+
+@pytest.mark.asyncio
+async def test_model_and_running_tool_share_work_deadline(tmp_path):
+    active_tool_cancelled = asyncio.Event()
+
+    class Provider(ScriptedProvider):
+        async def create_message(self, messages, tools=None, **options):
+            if tools:
+                await asyncio.sleep(0.35)
+            return await super().create_message(messages, tools=tools, **options)
+
+    provider = Provider([tool_response("inspect_test_data", {}), text_response("已有进度待核对")])
+    cfg = Config(workdir=str(tmp_path), turn_timeout=0.75)
+    async with AgentRuntime(cfg, provider=provider) as runtime:
+        @runtime.registry.register(name="inspect_test_data")
+        async def inspect_test_data() -> str:
+            try:
+                await asyncio.sleep(0.4)
+                return "已检查"
+            except asyncio.CancelledError:
+                active_tool_cancelled.set()
+                raise
+
+        events = await asyncio.wait_for(collect(runtime), 3)
+
+    assert active_tool_cancelled.is_set()
+    assert events[-1].data["stop_reason"] == "turn_timeout"
+    assert events[-1].data["budget"]["tool_results"]["termination_unconfirmed"] == 1
+    result = next(event for event in events if event.type == "tool_done")
+    assert result.data["execution"]["termination_confirmed"] is False
+    assert "终止状态未确认" in events[-1].text
+    assert "先核对实际状态" in events[-1].data["recovery_blocked"]
+    assert "recovery_id" not in events[-1].data
+
+
+@pytest.mark.asyncio
+async def test_memory_timeout_preserves_delivered_answer(tmp_path):
+    memory_cancelled = asyncio.Event()
+
+    class Provider(ScriptedProvider):
+        async def create_message(self, messages, tools=None, **options):
+            if tools is None:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    memory_cancelled.set()
+            return await super().create_message(messages, tools=tools, **options)
+
+    cfg = Config(workdir=str(tmp_path), turn_timeout=0.6)
+    async with AgentRuntime(cfg, provider=Provider([text_response("答复完成")])) as runtime:
+        events = await asyncio.wait_for(collect(runtime), 3)
+        assert not runtime.workspace_lock.locked()
+
+    assert memory_cancelled.is_set()
+    assert any(event.type == "warning" and "记忆维护结果未确认" in event.text for event in events)
+    done = events[-1]
+    assert (done.text, done.data["delivery_status"]) == ("答复完成", "answered")
+    assert done.data["maintenance_stop_reason"] == "turn_timeout"
+
+
 def single_role_analysis_provider():
     """模型尝试缩成职责一维，之后只提交一条有真实源码支撑的结论。"""
     def respond(messages, tools, system):
@@ -85,6 +394,97 @@ def single_role_analysis_provider():
 
     provider = ScriptedProvider(handler=respond)
     return provider
+
+
+@pytest.mark.asyncio
+async def test_budget_continuation_rechecks_source_without_carrying_forward_stale_content(tmp_path):
+    source = tmp_path / "entry.py"
+    source.write_text("def obsolete_entry(): pass\n", encoding="utf-8")
+    provider = ScriptedProvider([
+        tool_response("read_file", {"path": "entry.py"}, "first"),
+        text_response("obsolete_entry 的调用方尚待确认。"),
+        tool_response("read_file", {"path": "entry.py"}, "current"),
+        text_response("当前入口为 current_entry。"),
+    ])
+    cfg = Config(workdir=str(tmp_path), max_iterations=1)
+    async with AgentRuntime(cfg, provider=provider) as runtime:
+        first = (await collect(runtime, "确定入口"))[-1]
+        source.write_text("def current_entry(): pass\n", encoding="utf-8")
+        resumed = [event async for event in runtime.retry_turn(first.data["recovery_id"])]
+
+    assert any(event.type == "warning" and "旧证据已变化" in event.text for event in resumed)
+    assert any(event.type == "tool_done" and "current_entry" in event.tool_output for event in resumed)
+    resume_request = [call for call in provider.calls if call["tools"]][1]
+    assert "obsolete_entry" not in str(resume_request["messages"])
+    assert "旧读取结果未通过当前版本复核" in str(resume_request["messages"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approval_times_out", [False, True])
+async def test_budget_continuation_rechecks_external_evidence_with_fresh_approval(tmp_path, approval_times_out):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    external = tmp_path / "external.txt"
+    external.write_text("只允许初次读取的证据", encoding="utf-8")
+    approvals = []
+
+    async def approve(*_):
+        approvals.append(external)
+        if len(approvals) == 1:
+            return True
+        if approval_times_out:
+            await asyncio.Event().wait()
+        return False
+
+    provider = ScriptedProvider([
+        tool_response("read_file", {"path": str(external)}),
+        text_response("需要核对旧证据。"),
+        *([] if approval_times_out else [text_response("当前授权不足，无法确认外部证据。")]),
+    ])
+    cfg = Config(workdir=str(workspace), max_iterations=1)
+    async with AgentRuntime(cfg, provider=provider, approval_handler=approve) as runtime:
+        first = (await collect(runtime, "检查外部证据"))[-1]
+        if approval_times_out:
+            cfg.turn_timeout = 0.5
+        resumed = await asyncio.wait_for(_collect_retry(runtime, first.data["recovery_id"]), 3)
+
+    assert len(approvals) == 2
+    if approval_times_out:
+        assert resumed[-1].data["stop_reason"] == "turn_timeout"
+        assert resumed[-1].data["budget"]["model_requests"]["counts"]["final_answer"] == 0
+        return
+    assert "当前授权不足" in resumed[-1].text
+    resume_request = [call for call in provider.calls if call["tools"]][-1]
+    assert "只允许初次读取的证据" not in str(resume_request["messages"])
+    assert "旧读取结果未通过当前版本复核" in str(resume_request["messages"])
+
+
+async def _collect_retry(runtime, recovery_id):
+    return [event async for event in runtime.retry_turn(recovery_id)]
+
+
+@pytest.mark.asyncio
+async def test_analysis_timeout_marks_findings_pending_when_stop_hook_does_not_finish(tmp_path):
+    (tmp_path / "entry.py").write_text("def start(): pass\n", encoding="utf-8")
+    stop_cancelled = asyncio.Event()
+    bus = EventBus()
+
+    async def slow_stop(_):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stop_cancelled.set()
+
+    bus.subscribe(EventType.STOP, slow_stop)
+    cfg = Config(workdir=str(tmp_path), turn_timeout=0.8)
+    async with AgentRuntime(cfg, provider=single_role_analysis_provider(), event_bus=bus) as runtime:
+        events = await asyncio.wait_for(collect(runtime, analysis=True), 3)
+
+    assert stop_cancelled.is_set()
+    assert events[-1].data["analysis_status"] == "partial"
+    assert events[-1].data["stop_reason"] == "turn_timeout"
+    assert "职责（待复核）：提供入口函数" in events[-1].text
+    assert "分析完成" not in events[-1].text
 
 
 @pytest.mark.asyncio
@@ -174,9 +574,14 @@ async def test_analysis_checks_cited_source_without_model_reread(tmp_path, phase
                 return tool_response("read_file", read_args, "read")
             case 2:
                 state = json.loads(messages[-1]["content"][-1]["content"].rsplit("\n", 1)[1])
+                assert state["pending_dimensions"] == ["role"]
+                assert state["ready_to_finish"] is False
                 return tool_response("analysis_checkpoint", {"action": "record", "dimension": "role",
                                      "finding": finding, "evidence_ids": list(state["evidence"])}, "record")
             case 3:
+                state = json.loads(messages[-1]["content"][-1]["content"].rsplit("\n", 1)[1])
+                assert state["pending_dimensions"] == []
+                assert state["ready_to_finish"] is True
                 if phase == "resume":
                     change_source()
                     return ConnectionError("断开")
@@ -186,6 +591,8 @@ async def test_analysis_checks_cited_source_without_model_reread(tmp_path, phase
                 assert finding not in state["checks"]
                 assert "待复核" in state["checks"]
                 assert not state["evidence"]
+                assert state["pending_dimensions"] == ["role"]
+                assert state["ready_to_finish"] is False
         return text_response()
 
     def change_source():
@@ -446,7 +853,12 @@ async def test_analysis_can_record_blocker_after_three_failures_in_one_batch(tmp
     ])
     async with AgentRuntime(Config(workdir=str(tmp_path)), provider=provider) as runtime:
         events = await collect(runtime, "只检查入口", analysis=True, analysis_dimensions=["usage"])
+    close_request = provider.calls[-1]["messages"][-1]["content"][-1]["content"]
+    state = json.loads(close_request.rsplit("\n", 1)[1])
+    assert state["pending_dimensions"] == []
+    assert state["ready_to_finish"] is True
     assert events[-1].data["stop_reason"] == "analysis_finished"
+    assert events[-1].data["analysis_status"] == "partial"
     assert "三个候选入口均不存在" in events[-1].text
 
 
@@ -483,6 +895,51 @@ async def test_analysis_recovers_truncated_output_without_replaying_reads(tmp_pa
     else:
         assert events[-1].data["analysis_status"] == "complete"
         assert "定义初始值" in events[-1].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("final_step", "stop_reason", "status"), [
+    ("finish", "analysis_finished", "complete"),
+    ("read", "max_iterations", "partial"),
+    ("draft", "analysis_not_finished", "partial"),
+    ("truncated", "max_tokens", "partial"),
+])
+async def test_analysis_preserves_final_iteration_stop_priority(tmp_path, final_step, stop_reason, status):
+    (tmp_path / "entry.py").write_text("value = 1\n", encoding="utf-8")
+    finding = "入口定义初始值。"
+    stop_reasons = []
+
+    def respond(messages, tools, system):
+        match len(provider.calls):
+            case 1:
+                return tool_response("read_file", {"path": "entry.py"}, "read")
+            case 2:
+                state = json.loads(messages[-1]["content"][-1]["content"].rsplit("\n", 1)[1])
+                return tool_response("analysis_checkpoint", {"action": "record", "dimension": "role",
+                                     "finding": finding, "evidence_ids": list(state["evidence"])}, "record")
+            case 3:
+                if final_step == "finish":
+                    return tool_response("analysis_checkpoint", {"action": "finish"}, "finish")
+                if final_step == "read":
+                    return tool_response("read_file", {"path": "entry.py"}, "last-read")
+                return text_response("未校验草稿", "max_tokens" if final_step == "truncated" else "end_turn")
+        pytest.fail("迭代上限后不应再次调用模型。")
+
+    async def record_stop(event):
+        stop_reasons.append(event.data["stop_reason"])
+
+    provider = ScriptedProvider(handler=respond)
+    cfg = Config(workdir=str(tmp_path), max_iterations=3)
+    async with AgentRuntime(cfg, provider=provider) as runtime:
+        runtime.bus.subscribe(EventType.STOP, record_stop)
+        events = await collect(runtime, "检查入口职责", analysis=True, analysis_dimensions=["role"])
+        assert "未校验草稿" not in str(runtime.messages)
+
+    done = events[-1]
+    assert (done.type, done.data["stop_reason"], done.data["analysis_status"]) == ("done", stop_reason, status)
+    assert stop_reasons == [stop_reason]
+    assert finding in done.text
+    assert all("未校验草稿" not in event.text for event in events)
 
 
 @pytest.mark.asyncio
@@ -1267,6 +1724,41 @@ async def test_runtime_tracks_cross_turn_reuse_without_stopping_new_requests(tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_question_uses_current_evidence_and_budget_in_the_same_model_request(tmp_path, stream):
+    (tmp_path / "memory_path.py").write_text('DIRECTORY = ".memory"\n', encoding="utf-8")
+    (tmp_path / "memory_runtime.py").write_text("load_before_reply(); extract_after_reply()\n", encoding="utf-8")
+
+    def respond(messages, tools, system):
+        assert "已有信息足以回答当前问题时直接作答" in system
+        assert "会改变结论" in system
+        if 'DIRECTORY = ".memory"' not in str(messages):
+            assert "本次请求后剩余主循环轮次 2" in system
+            return tool_response("read_file", {"path": "memory_path.py"}, "path")
+        if "extract_after_reply()" not in str(messages):
+            assert "本次请求后剩余主循环轮次 1" in system
+            return tool_response("read_file", {"path": "memory_runtime.py"}, "lifecycle")
+        assert "本次请求后剩余主循环轮次 0" in system
+        assert "已回填工具批次 2" in system
+        return text_response("记忆存于 .memory，回复前读取，回复后提取。")
+
+    provider = ScriptedProvider(handler=respond)
+    cfg = Config(workdir=str(tmp_path), max_iterations=3)
+    async with AgentRuntime(cfg, provider=provider) as runtime:
+        events = await collect(runtime, "跨会话记忆存在哪里、何时读写？", stream=stream)
+        assert "本次请求后剩余主循环轮次" not in str(runtime.messages)
+
+    done = events[-1]
+    assert done.data["delivery_status"] == "answered"
+    assert done.text == "记忆存于 .memory，回复前读取，回复后提取。"
+    assert [event.data["input"]["path"] for event in events if event.type == "tool_start"] == [
+        "memory_path.py", "memory_runtime.py",
+    ]
+    requests = done.data["budget"]["model_requests"]["counts"]
+    assert (requests["main"], requests["final_answer"]) == (3, 0)
+
+
+@pytest.mark.asyncio
 async def test_runtime_stops_after_three_read_only_rounds_without_new_evidence(tmp_path):
     (tmp_path / "note.txt").write_text("稳定证据", encoding="utf-8")
 
@@ -1276,6 +1768,8 @@ async def test_runtime_stops_after_three_read_only_rounds_without_new_evidence(t
         call_number = sum(1 for message in messages if message.get("role") == "assistant"
                           for block in message.get("content", [])
                           if isinstance(block, dict) and block.get("type") == "tool_use")
+        if call_number >= 2:
+            assert f"连续复用读取批次 {call_number - 1}" in system
         return tool_response("read_file", {"path": "note.txt"}, f"repeat-{call_number}")
 
     provider = ScriptedProvider(handler=handle)
@@ -1367,6 +1861,75 @@ async def test_runtime_reports_context_limit_if_provider_rejects_preserved_reque
     calls = [call["messages"] for call in provider.calls if call["tools"] is not None]
     assert len(calls) == 2
     assert all(sum(message.get("content") == prompt for message in messages) == 1 for messages in calls)
+
+
+@pytest.mark.asyncio
+async def test_model_hooks_wrap_each_retry_attempt(tmp_path, monkeypatch):
+    monkeypatch.setattr("coding_agent.context.recovery._retry_delay", lambda _: 0)
+    observed = []
+
+    def respond(messages, tools, system):
+        observed.append("provider")
+        if observed.count("provider") == 1:
+            return model_http_error(429)
+        return text_response("完成")
+
+    async def record(event):
+        if event.data.get("purpose") == "agent":
+            observed.append(event.type)
+
+    bus = EventBus()
+    for event_type in (EventType.PRE_LLM_CALL, EventType.ERROR, EventType.POST_LLM_CALL):
+        bus.subscribe(event_type, record)
+    async with AgentRuntime(Config(workdir=str(tmp_path)), provider=ScriptedProvider(handler=respond),
+                            event_bus=bus) as runtime:
+        events = await collect(runtime)
+
+    assert observed == [EventType.PRE_LLM_CALL, "provider", EventType.ERROR,
+                        EventType.PRE_LLM_CALL, "provider", EventType.POST_LLM_CALL]
+    done = events[-1]
+    assert (done.type, done.text) == ("done", "完成")
+    requests = done.data["budget"]["model_requests"]
+    assert requests["counts"]["main"] == 1
+    main = next(request for request in requests["recent"] if request["phase"] == "main")
+    assert main["application_attempts"] == 2
+    assert main["application_retries"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_cancelling_model_request_releases_turn_and_stops_provider(tmp_path, stream):
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    class WaitingProvider(ScriptedProvider):
+        async def create_message(self, messages, tools=None, **kwargs):
+            if tools is not None and not started.is_set():
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.set()
+            return await super().create_message(messages, tools=tools, **kwargs)
+
+    async def consume(runtime):
+        async with aclosing(runtime.run_turn("取消此轮", stream=stream)) as events:
+            return [event async for event in events]
+
+    provider = WaitingProvider([text_response("下一轮完成")])
+    async with AgentRuntime(Config(workdir=str(tmp_path)), provider=provider) as runtime:
+        task = asyncio.create_task(consume(runtime))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+        assert stopped.is_set()
+        assert not runtime.turn_lock.locked()
+        events = await collect(runtime, "开始下一轮", stream=stream)
+
+    assert (events[-1].type, events[-1].text) == ("done", "下一轮完成")
 
 
 @pytest.mark.asyncio
@@ -1490,9 +2053,49 @@ async def test_runtime_recovers_output_limit_without_replaying_tools(tmp_path):
         events = await collect(runtime)
         assert any(e.type == "text_reset" for e in events)
         assert events[-1].text == "完整回答"
+        budget = events[-1].data["budget"]
+        assert budget["iterations_used"] == 2
+        assert [request["phase"] for request in budget["model_requests"]["recent"]] == [
+            "main", "output_recovery", "maintenance",
+        ]
         agent_calls = [c for c in provider.calls if c["tools"] is not None]
         assert agent_calls[1]["max_tokens"] == 64000
         assert "截断" not in str(runtime.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_runtime_reports_output_limit_in_final_iteration(tmp_path, stream):
+    (tmp_path / "note.txt").write_text("已核实的内容", encoding="utf-8")
+    truncated = tool_response("write_file", {"path": "draft.txt"}, "unfinished")
+    truncated.stop_reason = "max_tokens"
+    truncated.content.insert(0, {"type": "text", "text": "未写完的说明"})
+
+    def respond(messages, tools, system):
+        if tools == []:
+            assert "已核实的内容" in str(messages)
+            assert "unfinished" not in str(messages)
+            return text_response("已读取 note.txt，说明尚未完成。")
+        if len(provider.calls) == 1:
+            return tool_response("read_file", {"path": "note.txt"})
+        return truncated
+
+    provider = ScriptedProvider(handler=respond)
+    cfg = Config(workdir=str(tmp_path), max_iterations=2)
+    async with AgentRuntime(cfg, provider=provider) as runtime:
+        events = await collect(runtime, "检查文件", stream=stream)
+        assert "unfinished" not in str(runtime.messages)
+
+    done = events[-1]
+    assert (done.type, done.data["stop_reason"], done.data["delivery_status"]) == ("done", "max_tokens", "partial")
+    assert done.data["final_answer_generated"] is True
+    assert "模型输出达到长度上限" in done.text
+    assert "已读取 note.txt，说明尚未完成。" in done.text
+    assert [event.tool_name for event in events if event.type == "tool_start"] == ["read_file"]
+    assert not (tmp_path / "draft.txt").exists()
+    budget = done.data["budget"]
+    assert (budget["iterations_used"], budget["tool_batches"]) == (2, 1)
+    assert budget["model_requests"]["counts"]["output_recovery"] == 0
 
 
 @pytest.mark.asyncio
@@ -1537,9 +2140,50 @@ async def test_team_lifecycle_consumes_mail_claims_tasks_and_shuts_down(tmp_path
         assert "队友工作完成" in result
         inbox = runtime.team.check_inbox("lead")
         assert inbox[0]["type"] == "result"
+        assert inbox[0]["metadata"]["delivery_status"] == "answered"
+        assert inbox[0]["content"] == result
         assert not runtime.team.active_names
         assert any("worker" in c["system"] for c in provider.calls)
         assert runtime.tasks.get(queued.id).owner == "worker"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("responses", "message_type", "delivery_status", "expected_text"),
+    [
+        (
+            [tool_response("write_file", {"path": "result.txt", "content": "已写入"}),
+             ModelRequestError("模型服务暂不可用")],
+            "error", "failed", ("模型服务暂不可用", "write_file", "执行成功"),
+        ),
+        (
+            [text_response("", reason="tool_use"), text_response("已确认配置，尚未完成验证")],
+            "result", "partial", ("已确认配置，尚未完成验证", "未提供有效工具调用"),
+        ),
+    ],
+)
+async def test_teammate_delivers_turn_outcome_to_lead(
+    tmp_path, responses, message_type, delivery_status, expected_text,
+):
+    provider = ScriptedProvider(responses)
+    cfg = Config(workdir=str(tmp_path), team_idle_timeout=0.02)
+    async with AgentRuntime(cfg, provider=provider) as runtime:
+        queued = runtime.tasks.create("后续独立任务") if delivery_status == "failed" else None
+        spawned = await runtime.registry.dispatch("spawn_teammate", {
+            "name": "worker", "role": "tester", "prompt": "验证任务结果",
+        })
+        assert not spawned.error
+        waited = await asyncio.wait_for(runtime.registry.dispatch("wait_teammate", {"name": "worker"}), 2)
+        inbox = runtime.team.check_inbox("lead")
+        if queued is not None:
+            assert runtime.tasks.get(queued.id).status == "pending"
+
+    assert len(inbox) == 1
+    assert inbox[0]["from"] == "worker"
+    assert inbox[0]["type"] == message_type
+    assert inbox[0]["metadata"]["delivery_status"] == delivery_status
+    assert waited.content == inbox[0]["content"]
+    assert all(part in waited.content for part in expected_text)
 
 
 @pytest.mark.asyncio
@@ -1553,6 +2197,7 @@ async def test_runtime_close_cancels_background_lifecycle(tmp_path):
     await runtime.aclose()
     assert not runtime.team.active_names
     assert provider.closed
+    assert runtime.team.check_inbox("lead") == []
 
 
 @pytest.mark.asyncio
@@ -1641,10 +2286,18 @@ async def test_child_runtime_returns_model_failure_instead_of_empty_success(tmp_
 
 
 @pytest.mark.asyncio
-async def test_stream_failure_after_text_is_not_replayed(tmp_path):
+@pytest.mark.parametrize("retryable", [False, True])
+async def test_stream_failure_after_text_is_not_replayed(tmp_path, monkeypatch, retryable):
+    monkeypatch.setattr("coding_agent.context.recovery._retry_delay", lambda _: 0)
+
     class InterruptedProvider(ScriptedProvider):
+        attempts = 0
+
         async def stream_message(self, *args, **kwargs):
+            self.attempts += 1
             yield StreamEvent(type="text_delta", text="已输出")
+            if retryable:
+                raise openai.APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
             raise ModelRequestError("模型响应连接中断")
 
     provider = InterruptedProvider()
@@ -1653,7 +2306,33 @@ async def test_stream_failure_after_text_is_not_replayed(tmp_path):
         assert [event.type for event in events] == ["text_delta", "error"]
         assert events[0].text == "已输出"
         assert "已显示部分内容，未自动重放" in events[-1].text
-        assert not any(event.type == "done" for event in events)
+        assert provider.attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_stream_retries_after_whitespace_without_leaking_it(tmp_path, monkeypatch):
+    monkeypatch.setattr("coding_agent.context.recovery._retry_delay", lambda _: 0)
+
+    class InterruptedProvider(ScriptedProvider):
+        attempts = 0
+
+        async def stream_message(self, *args, **kwargs):
+            self.attempts += 1
+            if self.attempts == 1:
+                yield StreamEvent(type="text_delta", text=" \n")
+                raise openai.APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
+            yield StreamEvent(type="text_delta", text="\t")
+            yield StreamEvent(type="text_delta", text="重试完成")
+            yield StreamEvent(type="done", response=text_response("\t重试完成！"))
+
+    provider = InterruptedProvider()
+    async with AgentRuntime(Config(workdir=str(tmp_path)), provider=provider) as runtime:
+        events = await collect(runtime, "测试")
+
+    assert provider.attempts == 2
+    assert [(event.type, event.text) for event in events if event.type != "warning"] == [
+        ("text_delta", "\t重试完成"), ("text_delta", "！"), ("done", "\t重试完成！"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -1752,6 +2431,14 @@ async def test_connection_retry_discards_partial_tool_call_and_executes_once(tmp
         assert "incomplete" not in str(runtime.messages)
         assert provider.attempts == 3
         assert (tmp_path / "result.txt").read_text() == "complete"
+        budget = events[-1].data["budget"]
+        assert budget["iterations_used"] == 2
+        retried = [request for request in budget["model_requests"]["recent"] if request["application_retries"]]
+        assert len(retried) == 1
+        assert retried[0]["phase"] == "main" and retried[0]["application_attempts"] == 2
+        assert retried[0]["request_id"] == next(
+            event.data["logical_request_id"] for event in events if event.data.get("phase") == "requesting"
+        )
 
 
 @pytest.mark.asyncio
@@ -1822,6 +2509,7 @@ async def test_runtime_keeps_persisted_output_reference_after_micro_compaction(t
     {"max_iterations": False}, {"team_idle_timeout": -1}, {"mcp_servers": "docs"},
     {"model_timeout": 0}, {"model_idle_timeout": 0}, {"model_connect_timeout": float("inf")},
     {"final_answer_timeout": float("nan")}, {"maintenance_timeout": float("inf")},
+    {"turn_timeout": 0}, {"turn_timeout": float("inf")},
     {"progress_interval": float("nan")}, {"model_timeout": True},
     {"model_max_attempts": True}, {"model_max_attempts": 0}, {"model_max_attempts": 21},
 ])

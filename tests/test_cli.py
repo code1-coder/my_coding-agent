@@ -76,18 +76,19 @@ def test_tool_display_escapes_control_characters_and_preserves_path(capsys):
     assert "\x1b" not in output
 
 
-@pytest.mark.parametrize("is_error", [True, False])
-def test_tool_failure_shows_path_and_escapes_error(capsys, is_error):
-    main._print_event(main.LoopEvent(type="tool_done", tool_name="read_file", tool_output="Error: missing\nfile",
-                                   data={"input": {"path": "missing.py"}, "is_error": is_error}))
-    assert capsys.readouterr().err == "[工具失败] read_file missing.py: Error: missing\\nfile\n"
+@pytest.mark.parametrize("status, message", [({"is_error": True}, "missing"), ({}, "Error: missing")],
+                         ids=["structured", "legacy"])
+def test_tool_failure_shows_path_and_escapes_error(capsys, status, message):
+    main._print_event(main.LoopEvent(type="tool_done", tool_name="read_file", tool_output=f"{message}\nfile",
+                                   data={"input": {"path": "missing.py"}, **status}))
+    assert capsys.readouterr().err == f"[工具失败] read_file missing.py: {message}\\nfile\n"
 
 
-@pytest.mark.parametrize("is_error", [True, False])
-def test_bash_failure_shows_command_and_escapes_error(capsys, is_error):
+@pytest.mark.parametrize("status", [{"is_error": True}, {}], ids=["structured", "legacy"])
+def test_bash_failure_shows_command_and_escapes_error(capsys, status):
     command = 'python "中文 空格/script.py"'
     main._print_event(main.LoopEvent(type="tool_done", tool_name="bash", tool_output="Error: failed\ncommand",
-                                   data={"input": {"command": command}, "is_error": is_error}), color=False)
+                                   data={"input": {"command": command}, **status}), color=False)
     assert capsys.readouterr().err == f"[工具失败] bash {command}: Error: failed\\ncommand\n"
 
 
@@ -383,6 +384,56 @@ def test_chat_searches_external_directory_after_terminal_confirmation(tmp_path, 
     assert provider.closed
 
 
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_cli_uses_real_shell_exit_status_for_error_prefixed_output(tmp_path, monkeypatch, exit_code):
+    from test_runtime import ScriptedProvider, text_response, tool_response
+
+    command = f'"{sys.executable}" -c "import sys; print(\'Error: diagnostic\'); sys.exit({exit_code})"'
+    provider = ScriptedProvider([
+        tool_response("bash", {"command": command}),
+        text_response("命令已执行。"),
+    ])
+    monkeypatch.setattr(main, "load_config", lambda _: Config(workdir=str(tmp_path)))
+    monkeypatch.setattr(main, "_build_provider", lambda _: provider)
+
+    result = CliRunner().invoke(main.cli, ["run", "执行命令并报告结果"])
+
+    assert result.exit_code == 0, result.exception
+    tool_result = provider.calls[1]["messages"][-1]["content"][0]
+    execution = json.loads(tool_result["content"])
+    assert execution["exit_code"] == exit_code
+    assert execution["stdout"].strip() == "Error: diagnostic"
+    assert tool_result.get("is_error", False) is (exit_code != 0)
+    if exit_code == 0:
+        assert "[bash 完成] 退出码: 0" in result.stdout
+        assert "[工具失败]" not in result.stderr
+    else:
+        assert "[工具失败] bash" in result.stderr
+        assert "[退出码: 7]" in result.stderr
+        assert "[bash 完成]" not in result.stdout
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_cli_shell_output_preview_is_opt_in_and_escapes_controls(tmp_path, monkeypatch, enabled):
+    from test_runtime import ScriptedProvider, text_response, tool_response
+
+    script = tmp_path / "preview.py"
+    script.write_text("import sys\nprint('sample\\x1b[31m', file=sys.stderr)\n", encoding="utf-8")
+    command = f'"{sys.executable}" "{script}"'
+    provider = ScriptedProvider([tool_response("bash", {"command": command}), text_response("完成")])
+    monkeypatch.setattr(main, "load_config", lambda _: Config(workdir=str(tmp_path)))
+    monkeypatch.setattr(main, "_build_provider", lambda _: provider)
+    args = ["--shell-output"] if enabled else []
+
+    result = CliRunner().invoke(main.cli, [*args, "run", "执行测试命令"])
+
+    assert result.exit_code == 0, result.exception
+    assert "[bash 完成] 退出码: 0" in result.stdout
+    assert "sample" not in result.stdout
+    assert (r"stderr] sample\u001b[31m\n" in result.stderr) is enabled
+    assert "\x1b" not in result.stderr
+
+
 @pytest.mark.parametrize("mode", ["run", "chat", "limit"])
 def test_cli_delivers_result_after_real_file_write(tmp_path, monkeypatch, mode):
     from test_runtime import ScriptedProvider, text_response, tool_response
@@ -405,7 +456,55 @@ def test_cli_delivers_result_after_real_file_write(tmp_path, monkeypatch, mode):
     assert "Wrote" in str(summary_calls[0]["messages"])
     if mode == "limit":
         assert "轮次上限" in result.output
+        assert "[部分交付]" in result.stderr
     assert provider.closed
+
+
+@pytest.mark.parametrize(("mode", "exit_code"), [("default", 0), ("strict", 3), ("chat", 0), ("complete", 0)])
+def test_cli_reports_partial_delivery_at_iteration_limit(tmp_path, monkeypatch, mode, exit_code):
+    from test_runtime import ScriptedProvider, text_response, tool_response
+
+    complete = mode == "complete"
+    provider = ScriptedProvider([
+        tool_response("write_file", {"path": "first.txt", "content": "verified"}),
+        (tool_response("write_file", {"path": "second.txt", "content": "verified"}, "write-2") if complete
+         else tool_response("read_file", {"path": "first.txt"}, "read-1")),
+        text_response("已执行文件任务。"),
+    ])
+    monkeypatch.setattr(main, "load_config", lambda _: Config(workdir=str(tmp_path), max_iterations=3 if complete else 2))
+    monkeypatch.setattr(main, "_build_provider", lambda _: provider)
+    prompt = "写入并核对两份文件"
+    args = ["chat"] if mode == "chat" else ["run", *(["--strict-exit"] if mode != "default" else []), prompt]
+    result = CliRunner().invoke(main.cli, args, input=f"{prompt}\nexit\n")
+
+    assert result.exit_code == exit_code, result.exception
+    assert (tmp_path / "first.txt").is_file()
+    assert (tmp_path / "second.txt").is_file() is complete
+    assert ("[部分交付]" in result.stderr) is not complete
+    if not complete:
+        assert "轮次 2/2，工具批次 2，成功 2，失败 0，终止未确认 0" in result.stderr
+        assert result.stderr.count("接近本轮执行轮次上限") == 1
+
+
+def test_chat_continues_partial_delivery_with_fresh_budget(tmp_path, monkeypatch):
+    from test_runtime import ScriptedProvider, text_response, tool_response
+
+    (tmp_path / "source.txt").write_text("需要保留的证据", encoding="utf-8")
+    provider = ScriptedProvider([
+        tool_response("read_file", {"path": "source.txt"}),
+        text_response("已找到证据，解释仍待完成。"),
+        text_response("已根据证据补齐解释。"),
+    ])
+    monkeypatch.setattr(main, "load_config", lambda _: Config(workdir=str(tmp_path), max_iterations=1))
+    monkeypatch.setattr(main, "_build_provider", lambda _: provider)
+    result = CliRunner().invoke(main.cli, ["chat"], input="读取源文件并解释\n/retry\nexit\n")
+
+    assert result.exit_code == 0, result.exception
+    assert "输入 /retry 继续处理待查事项" in result.stderr
+    assert "已根据证据补齐解释" in result.stdout
+    resumed = [call for call in provider.calls if call["tools"]][-1]
+    assert "需要保留的证据" in str(resumed["messages"])
+    assert "解释仍待完成" in str(resumed["messages"])
 
 
 @pytest.mark.parametrize("user_input", ["q\n", "exit\n", ""])
@@ -576,10 +675,12 @@ def test_chat_handles_empty_or_invalid_memory_output(provider, tmp_path, respons
 
 
 def test_chat_reports_memory_write_failure(provider, monkeypatch):
-    async def fail_write(self, messages):
+    provider.memory_response = lambda _: _name_memory("李华")
+
+    def fail_write(self, name, mem_type, description, body):
         raise PermissionError("记忆目录只读")
 
-    monkeypatch.setattr(MemoryStore, "extract", fail_write)
+    monkeypatch.setattr(MemoryStore, "write_file", fail_write)
     result = CliRunner().invoke(main.cli, ["chat"], input="你好\nexit\n")
     assert result.exit_code == 0, result.exception
     assert "[记忆] 写入失败" in result.output

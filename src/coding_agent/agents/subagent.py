@@ -13,7 +13,7 @@
 
 用法::
 
-    pool = AgentPool(size=4, workdir=Path.cwd())
+    pool = AgentPool(size=4, workdir=Path.cwd(), llm_call=async_llm_call)
     result = await pool.dispatch("找出所有 Python 文件并统计行数")
 """
 

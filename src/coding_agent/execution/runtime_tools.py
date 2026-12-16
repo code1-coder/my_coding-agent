@@ -10,8 +10,9 @@ from coding_agent.agents.lifecycle import AgentLifecycle
 from coding_agent.tools import build_builtin_tools
 
 if TYPE_CHECKING:
-    from coding_agent.runtime import AgentRuntime
     from coding_agent.tools.registry import ToolRegistry
+
+    from .runtime import AgentRuntime
 
 
 def register_runtime_tools(runtime: AgentRuntime, registry: ToolRegistry, *, agent_name: str,
@@ -107,10 +108,12 @@ def register_runtime_tools(runtime: AgentRuntime, registry: ToolRegistry, *, age
         )
 
         async def run_turn(messages, system, max_turns):
-            return await runtime.run_child(messages, system, agent_name=name,
-                                           registry=child_registry, max_iterations=max_turns)
+            return await runtime._run_child_result(messages, system, agent_name=name,
+                                                   registry=child_registry, max_iterations=max_turns)
 
-        return runtime.team.spawn_async(name, lambda: lifecycle.run_async(prompt, run_turn=run_turn))
+        return runtime.team.spawn_async(name, lambda: lifecycle.run_async(
+            prompt, run_turn=run_turn, workspace_lock=runtime.workspace_lock,
+        ))
 
     @registry.register(name="list_teammates", description="列出当前仍在运行的队友。")
     async def list_teammates() -> str:

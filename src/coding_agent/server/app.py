@@ -7,7 +7,6 @@ import json
 import logging
 import uuid
 from contextlib import aclosing, asynccontextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 
@@ -19,46 +18,27 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from coding_agent.agents.tasks import TaskBoard
 from coding_agent.config import load_config
 from coding_agent.hooks.bus import EventType
-from coding_agent.loop import resolve_analysis_dimensions
+from coding_agent.execution import AgentRuntime
+from coding_agent.execution.loop import resolve_analysis_dimensions
 from coding_agent.memory import MemoryStore
-from coding_agent.runtime import AgentRuntime, RetryUnavailable, build_provider
+from coding_agent.execution.runtime import RetryUnavailable, build_provider
+
+from .state import ActiveChat, PendingApproval, WebState
 
 logger = logging.getLogger(__name__)
-
-sessions: dict[str, list[dict[str, Any]]] = {}
-runtimes: dict[str, AgentRuntime] = {}
-ws_connections: set[WebSocket] = set()
-_session_locks: dict[str, asyncio.Lock] = {}
-_workspace_locks: dict[str, asyncio.Lock] = {}
-_subscribers: dict[str, set[asyncio.Queue]] = {}
-
-
-@dataclass
-class PendingApproval:
-    session_id: str
-    future: asyncio.Future
-
-
-pending_approvals: dict[str, PendingApproval] = {}
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """服务关闭时停止队友、取消审批等待并关闭所有会话客户端。"""
+    state = WebState()
+    app.state.web = state
     try:
         yield
     finally:
-        for pending in list(pending_approvals.values()):
-            pending.future.cancel()
-        await asyncio.gather(*(runtime.aclose() for runtime in runtimes.values()),
-                             return_exceptions=True)
-        runtimes.clear()
-        sessions.clear()
-        pending_approvals.clear()
-        _subscribers.clear()
-        _session_locks.clear()
-        _workspace_locks.clear()
-        ws_connections.clear()
+        try:
+            await state.aclose()
+        finally:
+            del app.state.web
 
 
 app = FastAPI(title="coding-agent", version="0.1.0", lifespan=lifespan)
@@ -72,43 +52,23 @@ def _get_provider(cfg):
     return build_provider(cfg)
 
 
-async def _broadcast_ws(payload: dict[str, Any]) -> None:
-    """仅向同一会话广播，避免不同页面收到其他会话的工具或审批信息。"""
-    dead = set()
-    for ws in list(ws_connections):
-        if ws.query_params.get("session_id", "default") != payload.get("session_id", "default"):
-            continue
-        try:
-            await ws.send_json(payload)
-        except Exception:
-            dead.add(ws)
-    ws_connections.difference_update(dead)
-
-
-async def _publish(session_id: str, payload: dict[str, Any]) -> None:
-    payload = {"session_id": session_id, **payload}
-    for queue in tuple(_subscribers.get(session_id, ())):
-        queue.put_nowait(payload)
-    await _broadcast_ws(payload)
-
-
-async def _get_runtime(session_id: str) -> AgentRuntime:
+async def _get_runtime(state: WebState, session_id: str) -> AgentRuntime:
     """按会话复用运行层，使背景任务、Hook 状态和历史在请求间保持连续。"""
-    lock = _session_locks.setdefault(session_id, asyncio.Lock())
+    lock = state.session_locks.setdefault(session_id, asyncio.Lock())
     async with lock:
         cfg = load_config()
-        current = runtimes.get(session_id)
+        current = state.runtimes.get(session_id)
         if current is not None:
             return current
         workspace = str(Path(cfg.workdir).resolve())
-        workspace_lock = _workspace_locks.setdefault(workspace, asyncio.Lock())
+        workspace_lock = state.workspace_locks.setdefault(workspace, asyncio.Lock())
 
         async def approve(tool_name, params, reason):
             approval_id = uuid.uuid4().hex
             future = asyncio.get_running_loop().create_future()
-            pending_approvals[approval_id] = PendingApproval(session_id, future)
+            state.pending_approvals[approval_id] = PendingApproval(session_id, future)
             try:
-                await _publish(session_id, {
+                await state.publish(session_id, {
                     "type": "approval_required", "approval_id": approval_id,
                     "tool_name": tool_name, "input": params, "reason": reason,
                 })
@@ -116,14 +76,14 @@ async def _get_runtime(session_id: str) -> AgentRuntime:
             except asyncio.TimeoutError:
                 return False
             finally:
-                pending_approvals.pop(approval_id, None)
-                await _publish(session_id, {"type": "approval_finished", "approval_id": approval_id})
+                state.pending_approvals.pop(approval_id, None)
+                await state.publish(session_id, {"type": "approval_finished", "approval_id": approval_id})
 
         runtime = AgentRuntime(cfg, provider_factory=_get_provider, session_id=session_id,
                                approval_handler=approve, workspace_lock=workspace_lock)
 
         async def notify_tool(event):
-            await _broadcast_ws({
+            await state.broadcast({
                 "session_id": session_id, "type": "tool_use",
                 "tool_id": event.data.get("tool_id", ""),
                 "execution_id": event.data.get("execution_id", ""),
@@ -134,7 +94,7 @@ async def _get_runtime(session_id: str) -> AgentRuntime:
         runtime.bus.subscribe(EventType.PRE_TOOL_USE, notify_tool, priority=90)
 
         async def notify_tool_done(event):
-            await _broadcast_ws({
+            payload = {
                 "session_id": session_id, "type": "tool_done",
                 "tool_id": event.data.get("tool_id", ""),
                 "execution_id": event.data.get("execution_id", ""),
@@ -143,7 +103,13 @@ async def _get_runtime(session_id: str) -> AgentRuntime:
                 "output": str(event.data.get("output", ""))[:4000],
                 "is_error": bool(event.data.get("error")),
                 "execution": event.data.get("execution", {}),
-            })
+            }
+            # 取消时 AgentLoop 会发布结果，但不会继续产出本轮的迭代事件。
+            # 只为认领了该 execution_id 的对话保留结果，避免混入后台队友的事件。
+            for active in state.active_chats.values():
+                if active.session_id == session_id and payload["execution_id"] in active.pending_tools:
+                    active.pending_tools[payload["execution_id"]] = payload
+            await state.broadcast(payload)
 
         runtime.bus.subscribe(EventType.POST_TOOL_USE, notify_tool_done, priority=90)
         try:
@@ -151,8 +117,7 @@ async def _get_runtime(session_id: str) -> AgentRuntime:
         except BaseException:
             await runtime.aclose()
             raise
-        runtimes[session_id] = runtime
-        sessions[session_id] = runtime.messages
+        state.runtimes[session_id] = runtime
         return runtime
 
 
@@ -183,15 +148,15 @@ class TaskActionRequest(BaseModel):
     action: Literal["claim", "complete"]
 
 
-def _task_board_and_lock() -> tuple[TaskBoard, asyncio.Lock]:
+def _task_board_and_lock(state: WebState) -> tuple[TaskBoard, asyncio.Lock]:
     """手动任务操作与智能体复用任务模块及工作区锁。"""
     workspace = str(Path(load_config().workdir).resolve())
-    return TaskBoard(workdir=workspace), _workspace_locks.setdefault(workspace, asyncio.Lock())
+    return TaskBoard(workdir=workspace), state.workspace_locks.setdefault(workspace, asyncio.Lock())
 
 
 @app.post("/tasks", status_code=201)
-async def create_task(body: CreateTaskRequest):
-    board, lock = _task_board_and_lock()
+async def create_task(body: CreateTaskRequest, request: Request):
+    board, lock = _task_board_and_lock(request.app.state.web)
     subject = body.subject.strip()
     if not subject:
         raise HTTPException(422, "任务名称不能为空")
@@ -208,18 +173,19 @@ async def create_task(body: CreateTaskRequest):
 
 
 @app.patch("/tasks/{task_id}")
-async def transition_task(task_id: str, body: TaskActionRequest):
+async def transition_task(task_id: str, body: TaskActionRequest, request: Request):
     """通过 TaskBoard 的状态转换保留依赖检查，避免前端任意改写状态。"""
-    board, lock = _task_board_and_lock()
+    board, lock = _task_board_and_lock(request.app.state.web)
     async with lock:
         try:
             task = board.get(task_id)
         except (ValueError, FileNotFoundError):
             raise HTTPException(404, "任务不存在")
         if body.action == "claim":
-            if task.status != "pending" or task.owner or not board.can_start(task_id):
+            result = board.try_claim(task_id, owner="manual")
+            if result.status != "claimed":
                 raise HTTPException(409, "任务已被认领、状态已变化或仍有未完成的依赖")
-            board.claim(task_id, owner="manual")
+            return {"task": result.task.to_dict()}
         else:
             if task.status != "in_progress":
                 raise HTTPException(409, "只能完成正在处理的任务")
@@ -228,11 +194,11 @@ async def transition_task(task_id: str, body: TaskActionRequest):
 
 
 @app.get("/workspace")
-async def workspace_snapshot(session_id: str = "default"):
+async def workspace_snapshot(request: Request, session_id: str = "default"):
     """读取看板需要的安全配置和模块快照；不创建模型客户端、不消费邮箱。"""
     cfg = load_config()
     workspace = Path(cfg.workdir).resolve()
-    runtime = runtimes.get(session_id)
+    runtime = request.app.state.web.runtimes.get(session_id)
     running = bool(runtime and runtime.turn_lock.locked())
     team = [{"name": "lead", "role": "主智能体", "state": "working" if running else "idle"}]
     if runtime:
@@ -262,7 +228,7 @@ async def resolve_approval(approval_id: str, request: Request):
     body = await request.json()
     if not isinstance(body, dict):
         raise HTTPException(422, "请求体必须是 JSON 对象")
-    pending = pending_approvals.get(approval_id)
+    pending = request.app.state.web.pending_approvals.get(approval_id)
     if pending is None or pending.future.done():
         raise HTTPException(404, "审批已结束或不存在")
     if body.get("session_id") != pending.session_id:
@@ -298,7 +264,9 @@ async def chat(request: Request):
         scope = resolve_analysis_dimensions(analysis, dimensions)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    return _chat_response(session_id, prompt=prompt, analysis=analysis, analysis_dimensions=scope)
+    return _chat_response(request.app.state.web, session_id, prompt=prompt, analysis=analysis, analysis_dimensions=scope,
+                          stop_confirmation=body.get("stop_confirmation") is True,
+                          shell_output=body.get("shell_output") is True)
 
 
 @app.post("/chat/retry")
@@ -312,33 +280,76 @@ async def retry_chat(request: Request):
         raise HTTPException(422, "session_id 必须是长度不超过 200 的非空字符串")
     if not isinstance(recovery_id, str) or not 1 <= len(recovery_id) <= 64:
         raise HTTPException(422, "缺少有效的 recovery_id")
-    runtime = runtimes.get(session_id)
+    runtime = request.app.state.web.runtimes.get(session_id)
     if runtime is None:
         raise HTTPException(404, "当前会话没有可续接请求")
     try:
         runtime.check_retry(recovery_id)
     except RetryUnavailable as exc:
         raise HTTPException(409, str(exc)) from exc
-    return _chat_response(session_id, retry=(runtime, recovery_id))
+    return _chat_response(request.app.state.web, session_id, retry=(runtime, recovery_id),
+                          stop_confirmation=body.get("stop_confirmation") is True,
+                          shell_output=body.get("shell_output") is True)
 
 
-def _chat_response(session_id: str, *, prompt: str = "", analysis: bool = False,
-                   analysis_dimensions: tuple[str, ...] | None = None,
-                   retry: tuple[AgentRuntime, str] | None = None):
+class StopChatRequest(BaseModel):
+    session_id: StrictStr = Field(min_length=1, max_length=200)
+
+
+def _get_active_chat(state: WebState, stop_id: str, session_id: str) -> ActiveChat:
+    active = state.active_chats.get(stop_id)
+    if active is None or active.task.done():
+        raise HTTPException(404, "对话已结束或不存在")
+    if active.session_id != session_id:
+        raise HTTPException(403, "对话不属于当前会话")
+    return active
+
+
+@app.post("/chat/{stop_id}/stop", status_code=202)
+async def stop_chat(stop_id: str, body: StopChatRequest, request: Request):
+    active = _get_active_chat(request.app.state.web, stop_id, body.session_id)
+    if not active.stopping:
+        active.stopping = True
+        active.task.cancel()
+    return {"status": "stopping"}
+
+
+@app.post("/chat/{stop_id}/tools/{execution_id}/stop", status_code=202)
+async def stop_shell(stop_id: str, execution_id: str, body: StopChatRequest, request: Request):
+    active = _get_active_chat(request.app.state.web, stop_id, body.session_id)
+    if active.stopping:
+        raise HTTPException(409, "本轮对话正在停止")
+    if execution_id not in active.pending_tools or not active.shell_executions.request_stop(execution_id):
+        raise HTTPException(404, "可停止的 Shell 命令已结束或不存在")
+    return {"status": "stopping", "execution_id": execution_id}
+
+
+def _chat_response(state: WebState, session_id: str, *, prompt: str = "", analysis: bool = False,
+                   analysis_dimensions: tuple[str, ...] | None = None, shell_output: bool = False,
+                   retry: tuple[AgentRuntime, str] | None = None, stop_confirmation: bool = False):
     async def event_stream() -> AsyncIterator[str]:
+        if state.closing:
+            return
         queue: asyncio.Queue = asyncio.Queue()
         sentinel = object()
-        subscribers = _subscribers.setdefault(session_id, set())
+        subscribers = state.subscribers.setdefault(session_id, set())
         subscribers.add(queue)
+        stop_id = uuid.uuid4().hex if stop_confirmation else None
+        active = None
 
         async def produce():
             try:
+                if stop_id is not None:
+                    queue.put_nowait({"type": "chat_started", "stop_id": stop_id})
+                shell_executions = active.shell_executions if active is not None else None
                 if retry is None:
-                    runtime = await _get_runtime(session_id)
-                    operation = runtime.run_turn(prompt, analysis=analysis, analysis_dimensions=analysis_dimensions)
+                    runtime = await _get_runtime(state, session_id)
+                    operation = runtime.run_turn(prompt, analysis=analysis, analysis_dimensions=analysis_dimensions,
+                                                 shell_output=shell_output, shell_executions=shell_executions)
                 else:
                     runtime, recovery_id = retry
-                    operation = runtime.retry_turn(recovery_id)
+                    operation = runtime.retry_turn(recovery_id, shell_output=shell_output,
+                                                   shell_executions=shell_executions)
                 async with aclosing(operation) as events:
                     async for event in events:
                         payload = {"type": event.type, **event.data}
@@ -349,16 +360,35 @@ def _chat_response(session_id: str, *, prompt: str = "", analysis: bool = False,
                         if event.tool_name:
                             payload.update(tool_name=event.tool_name, tool_id=event.tool_id,
                                            output=event.tool_output[:4000])
+                        if active is not None:
+                            if event.type == "tool_start":
+                                active.pending_tools[event.data["execution_id"]] = None
+                            elif event.type == "tool_done":
+                                active.pending_tools.pop(event.data["execution_id"], None)
                         queue.put_nowait(payload)
+            except asyncio.CancelledError:
+                if active is not None and active.stopping:
+                    unconfirmed = []
+                    for execution_id, result in active.pending_tools.items():
+                        if result is not None:
+                            queue.put_nowait(result)
+                        if result is None or result["execution"].get("termination_confirmed") is False:
+                            unconfirmed.append(execution_id)
+                    queue.put_nowait({"type": "chat_stopped", "unconfirmed_execution_ids": unconfirmed})
+                raise
             except (RetryUnavailable, PermissionError) as exc:
                 queue.put_nowait({"type": "error", "message": str(exc)})
             except Exception:
                 logger.exception("网页对话执行失败")
                 queue.put_nowait({"type": "error", "message": "会话执行异常，请查看服务端日志。"})
-            finally:
-                queue.put_nowait(sentinel)
 
         task = asyncio.create_task(produce())
+        state.producers.add(task)
+        task.add_done_callback(state.producers.discard)
+        # 若关闭发生在任务第一次执行前，流也必须收到结束标记。
+        task.add_done_callback(lambda _: queue.put_nowait(sentinel))
+        if stop_id is not None:
+            active = state.active_chats[stop_id] = ActiveChat(session_id, task)
         try:
             while True:
                 payload = await queue.get()
@@ -367,9 +397,17 @@ def _chat_response(session_id: str, *, prompt: str = "", analysis: bool = False,
                 yield _sse_event(payload)
         finally:
             subscribers.discard(queue)
-            if not task.done():
-                task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            if not subscribers:
+                state.subscribers.pop(session_id, None)
+            if stop_id is not None:
+                state.active_chats.pop(stop_id, None)
+            if active is not None and active.stopping:
+                # 原流断线时也不能再次取消显式停止已启动的清理。
+                await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+            else:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     return StreamingResponse(event_stream(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -378,8 +416,12 @@ def _chat_response(session_id: str, *, prompt: str = "", analysis: bool = False,
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
     """为当前页面会话注册通知通道，支持 ping/pong 心跳。"""
+    state: WebState = ws.app.state.web
     await ws.accept()
-    ws_connections.add(ws)
+    if state.closing:
+        await ws.close(code=1001)
+        return
+    state.ws_connections.add(ws)
     try:
         while True:
             if await ws.receive_text() == "ping":
@@ -387,7 +429,7 @@ async def websocket_endpoint(ws: WebSocket):
     except WebSocketDisconnect:
         pass
     finally:
-        ws_connections.discard(ws)
+        state.ws_connections.discard(ws)
 
 
 def _sse_event(data: dict[str, Any]) -> str:

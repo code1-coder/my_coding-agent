@@ -10,6 +10,8 @@
 
 以下命令均在项目根目录执行，直接使用虚拟环境中的解释器，无需激活虚拟环境。
 
+CLI 和网页共用的 Shell 工具（bash）支持 Windows 和 Linux。macOS 可按下面的步骤安装并启动 CLI 或网页服务，适合静态分析等无需 Shell 的任务。在 macOS 上调用 bash 工具会在启动命令前返回平台不支持。参见[Shell 平台要求与进程树验收](docs/code-tools.md#shell-进程树清理)。
+
 ### 1. 获取项目并安装依赖
 
 如果已经下载项目，直接进入包含 `pyproject.toml` 的目录，跳过克隆步骤。
@@ -90,7 +92,7 @@ export OPENAI_API_KEY="你的 API 密钥"
 **Windows PowerShell：**
 
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn coding_agent.server.app:app --host 127.0.0.1 --port 8080 --reload
+.\.venv\Scripts\python.exe -m uvicorn coding_agent.server.app:app --host 127.0.0.1 --port 8080 --loop asyncio --workers 1
 ```
 
 **macOS / Linux：**
@@ -104,7 +106,7 @@ export OPENAI_API_KEY="你的 API 密钥"
 - [健康检查](http://127.0.0.1:8080/health)：正常返回 `{"status":"ok"}`，仅确认服务存活，不验证模型配置。
 - [接口文档](http://127.0.0.1:8080/docs)：查看 HTTP 接口定义。
 
-保持终端运行，按 `Ctrl+C` 停止服务。`--reload` 用于开发时自动重载代码。以后启动时，进入项目目录、设置所需环境变量，再执行本节命令即可，无需重新创建虚拟环境。
+保持终端运行，按 `Ctrl+C` 停止服务。Windows 上使用上述单进程命令启动。Uvicorn 开启 `--reload` 或启用多个 worker 时会选择无法启动 Shell 子进程的 `SelectorEventLoop`。修改代码后，手动重启 Windows 网页服务。macOS / Linux 的示例使用 `--reload` 自动重载代码。
 
 ## 网页工作台
 
@@ -118,6 +120,8 @@ export OPENAI_API_KEY="你的 API 密钥"
 - **记忆与团队**：记忆页面读取 `MemoryStore` 中的真实内容，支持搜索与展开；团队页面显示当前会话的主智能体与活跃队友，“安排协作”可填入协作请求。
 
 任务与记忆每 5 秒同步一次，也可点击顶部刷新按钮。相同工作目录中的 CLI 与网页共享任务和记忆；团队和令牌用量按网页会话隔离。对话、执行记录保留在当前页面，刷新后会清空可见记录；服务进程内的模型上下文仍按原会话标识延续，持久化记忆单独保存在 `.memory/`。顶部连接状态仅代表页面与本地服务连接，不代表模型 API 已验证可用。
+
+同一工作目录请只运行一个 Web worker；如需同时运行 CLI，请使用独立工作目录，或错开对同一目录的任务和记忆写入。工作区锁只在同一 Web 应用进程内共享，跨进程同时认领同一任务可能都报告成功，磁盘最终只保留一个归属。见[共享工作区并发说明](docs/workspace-concurrency.md)。
 
 界面使用原生 HTML、CSS 和 JavaScript，Lucide 图标及许可证放在 `web/vendor/lucide/`，不依赖 CDN，也无需安装 Node.js。更新后重启网页服务并刷新页面即可。
 
@@ -142,6 +146,10 @@ macOS / Linux 将解释器路径替换为 `.venv/bin/python`。激活虚拟环�
 
 CLI 在模型确认正文后分段输出，终端和文件重定向都不会保留作废的草稿。工具进度和审批提示仍实时显示；请求中断时会保留已收到且未撤回的部分正文。
 
+达到执行轮次上限时，CLI 和网页显示「部分交付」、停止原因、轮次用量和工具结果计数。未能生成收尾答复时，运行时列出最近的工具执行编号与状态，并标明剩余事项未确认。单次 CLI 可用 `coding-agent run --strict-exit "任务内容"`，让部分交付返回退出码 `3`。默认退出约定与既有脚本兼容。
+
+普通问答由模型根据用户问题和已有证据决定是否继续查找。运行时在同一次模型请求中提供剩余轮次和连续复用读取的情况，帮助模型优先核实会改变结论的缺口。
+
 只想了解项目代码时，在交互式 CLI 输入 `/analyze 检查 runtime 在本项目中的作用`，使用 `coding-agent run --analysis "解释调用关系"`，或在网页勾选「静态分析」。此模式仅开放搜索、Python 提纲、分段读取和检查点登记，不执行项目代码、不编辑源码、不提取跨轮项目记忆。工作区外读取仍需审批。
 
 默认检查职责（`role`）、调用关系（`flow`）、入口与用法（`usage`）、生命周期与边界（`limits`）。模型不能更改必查维度。需要缩小范围时，请在入口显式选择：
@@ -150,9 +158,9 @@ CLI 在模型确认正文后分段输出，终端和文件重定向都不会保�
 - 单次 CLI：`coding-agent run --analysis --analysis-dimension role --analysis-dimension flow "检查 runtime"`。
 - 网页：勾选「静态分析」，在「必查维度」中保留本轮要检查的项。API 调用可在 `POST /chat` 的静态分析请求中传入 `"analysis_dimensions": ["role", "flow"]`。
 
-分析检查点记录有源码引用的阶段结论和缺口，必查维度与检查点随当前轮跨上下文压缩及 `/retry` 保留。搜索和提纲用于定位源码，确认结论需要引用 `read_file` 的结果。收尾和续接前会复核已引用的文件版本，工作区外文件须重新审批，无法验证的结论标记为待复核。
+分析检查点记录有源码引用的阶段结论和缺口，必查维度与检查点随当前轮跨上下文压缩及 `/retry` 保留。模型根据检查点中的待查维度决定补证或收尾。搜索和提纲用于定位源码，确认结论需要引用 `read_file` 的结果。收尾和续接前会复核已引用的文件版本，工作区外文件须重新审批，无法验证的结论标记为待复核。
 
-每轮最多读取 8 批、每批最多 4 项；每项结果最多 30,000 字符，超出时需缩小读取或搜索范围。连续两批没有新增证据就交付已有结论。静态分析的上下文压缩在内存中处理，检查点不跨会话或进程保存。结论是模型对静态证据的归纳，不表示已做动态验证。未显式启用时，普通对话仍按原编码流程工作。
+每轮最多读取 8 批、每批最多 4 项；每项结果最多 30,000 字符，超出时需缩小读取或搜索范围。连续两批没有新增证据就交付已有结论。静态分析的上下文压缩在内存中处理，检查点不跨会话或进程保存。结论是模型对静态证据的归纳，不表示已做动态验证。
 
 交互模式中输入 `q` 或 `exit` 退出。全局选项放在子命令之前，例如：
 
@@ -226,7 +234,7 @@ async def main():
 
 | 用途 | 模块名称 | 运行参数 |
 |------|----------|----------|
-| 网页控制台 | `uvicorn` | `coding_agent.server.app:app --host 127.0.0.1 --port 8080 --reload` |
+| 网页控制台 | `uvicorn` | `coding_agent.server.app:app --host 127.0.0.1 --port 8080 --loop asyncio --workers 1` |
 | 命令行对话 | `coding_agent_cli.main` | `chat` |
 | 单次任务 | `coding_agent_cli.main` | `run "列出项目中的 Python 文件"` |
 
@@ -255,7 +263,8 @@ context_limit: 50000        # 超过此估算令牌数后触发模型摘要
 max_messages: 50            # 长历史裁剪阈值
 keep_recent: 3             # 保留最近几条完整工具输出
 persist_threshold: 30000   # 超过此字符数的工具输出写入 .task_outputs/
-max_iterations: 50         # 每轮任务最多调用模型的次数
+max_iterations: 50         # 每轮任务的主循环迭代上限，一次迭代可包含一个工具批次
+turn_timeout: 1800          # 一次执行的总时间预算，单位为秒
 skills_dir: skills         # 相对 workdir 的技能目录
 mcp_servers: []            # 启动时加载的已注册 MCP 服务，如 [docs]
 team_idle_timeout: 60      # 队友空闲多少秒后退出
@@ -273,9 +282,13 @@ deny_list:                 # bash 命令的硬阻止子串，可按需补充
 
 记忆选择、提取、合并以及超限摘要会额外调用模型接口。流式响应已经输出文本后若中途断开，会报告错误，避免自动重放造成重复内容。修改运行配置后，CLI 重新启动，网页服务也需重新启动，以重新创建会话运行层。
 
+`turn_timeout` 从会话开始处理本次任务起计时，覆盖记忆、模型请求、工具执行、审批等待和收尾。进入预留的收尾时间后停止继续取证，优先整理已有结果。预留时间取总预算的 20% 与 `final_answer_timeout` 中较小的值。预算到期会发出 `turn_timeout` 停止原因，运行时先发出取消信号并等待现有清理流程结束。已通过收尾检查的答复仍按原状态交付，记忆维护超时会单独提示。
+
 尚未显示正文时，连接中断、空闲超时及已识别的瞬时服务错误共享 `model_max_attempts`（默认 5 次，含首次，支持 1～20）。连接错误原默认 3 次，限流或过载原最多 10 次；可显式设置 `model_max_attempts: 10` 保留更长的限流重试额度。退避和上下文恢复共用 `model_timeout`，且不会早于模型服务的 `Retry-After` 建议再次请求。
 
 失败尝试中未完成的工具调用不会执行，已显示的部分回复不会自动重放。对可恢复失败，交互式 `chat` 可输入 `/retry`，网页可点击“重试本次请求”；两者都从当前会话的已确认历史续接，不重新执行旧工具，也不复用审批。重试入口仅在当前进程、当前会话有效；新任务使旧入口失效。单次 `run` 失败仍以非零状态退出。
+
+轮次、时间、输出或静态分析读取预算耗尽时，部分交付会说明已有证据和待查事项。交互式 `chat` 可输入 `/retry`，网页可点击“继续处理待查事项”。预算续接使用新的轮次和时间预算，按现有权限流程复核旧证据。已调用的操作保留历史结果，续接时拦截工具名和参数相同的重复操作。终止状态未确认时，先人工核对工具实际状态，再发起新的请求。模型请求失败后的重试继续累计原任务的主循环轮次。
 
 同类环境变量同时存在时，地址优先读取 `ANTHROPIC_BASE_URL`；密钥按表中的顺序采用第一个非空值。设置模型后端时应同时确认模型、地址和密钥属于同一服务。
 
@@ -293,6 +306,7 @@ deny_list:                 # bash 命令的硬阻止子串，可按需补充
 | 找不到 `coding_agent` 或 `uvicorn` | 在项目根目录使用同一个虚拟环境解释器重新运行 `-m pip install -r requirements.txt` |
 | 提示端口被占用 | 检查是否已有服务运行，或将 `--port 8080` 改为其他未被占用的端口，并访问对应端口 |
 | Windows 启动报 `WinError 10013` | 运行 `netsh interface ipv4 show excludedportrange protocol=tcp` 检查系统保留端口；本机的 8000 位于排除范围内，请使用项目默认的 8080，并访问对应端口 |
+| Windows 网页的 Shell 工具提示 `SelectorEventLoop` | 用 `--loop asyncio --workers 1` 重新启动 Uvicorn，去掉 `--reload` |
 | 网页打开正常，但对话失败 | 检查模型标识、接口类型、地址和密钥；修改进程环境变量后重新启动服务 |
 | 启动后找不到网页或配置 | 确认从完整项目目录运行，保留 `web/`，并将工作目录设为项目根目录 |
 | 首次运行相关功能或测试时下载分词数据 | `tiktoken` 首次加载分词表需要联网，下载后使用本地缓存 |
@@ -313,15 +327,17 @@ deny_list:                 # bash 命令的硬阻止子串，可按需补充
 | `WebSocket` | `/ws` | 工具调用通知和心跳 |
 | `GET` | `/docs` | 交互式 HTTP 接口文档 |
 
+对话 SSE 的 `done` 保留 `stop_reason`，并提供 `delivery_status` 与 `budget`。`partial` 表示本轮部分交付，`answered` 表示流程已给出答复。模型请求失败仍发送 `error`。预算中的工具计数区分成功、失败与终止未确认，最多附上 8 条执行引用。模型请求按主循环、输出恢复、收尾和维护计数，并附上最近 16 条逻辑请求的应用层尝试及 HTTP 观测。Provider 没有完整 HTTP 观测时，HTTP 计数为 `null`。
+
 ## 项目结构
 
 | 路径 | 说明 |
 |------|------|
-| `src/coding_agent/loop.py` | 智能体主循环与工具并发执行 |
-| `src/coding_agent/runtime.py` | CLI 与网页共用的模块组装、会话状态和资源生命周期 |
-| `src/coding_agent/runtime_tools.py` | 技能、任务、子智能体、团队和 MCP 的工具适配 |
+| `src/coding_agent/execution/` | 共享执行层：`runtime.py` 管会话和资源，`loop.py` 编排单轮，`model_request.py` 管单次模型请求的尝试、超时和清理，`analysis.py` 管静态分析证据、批次和交付，`tool_batch.py` 调度并发工具、处理停止和历史配对，`events.py` 定义共享事件，`runtime_tools.py` 注册运行时工具，`turn_budget.py` 记录预算，`_stream_text.py` 校正流式正文 |
+| `src/coding_agent/loop.py`、`src/coding_agent/runtime.py` | 旧公共导入的兼容入口 |
+| `src/coding_agent/config.py` | 配置加载和验证 |
 | `src/coding_agent/providers/` | 模型服务接口适配 |
-| `src/coding_agent/tools/` | 内置工具、注册表和 MCP 集成 |
+| `src/coding_agent/tools/` | `shell.py` 负责 Shell 输出与执行结果，`_process_tree.py` 负责平台进程树的启动与回收，`builtin.py` 负责文件操作。包内还包含代码工具、注册表和 MCP 集成 |
 | `src/coding_agent/security/` | 权限检查 |
 | `src/coding_agent/context/` | 上下文压缩和错误恢复 |
 | `src/coding_agent/memory/` | 跨会话记忆的选择、提取和合并 |
@@ -329,15 +345,24 @@ deny_list:                 # bash 命令的硬阻止子串，可按需补充
 | `src/coding_agent/hooks/` | 事件总线及回调 |
 | `src/coding_agent/skills/` | 技能目录扫描与内容加载 |
 | `src/coding_agent/prompt.py` | 系统提示词组装和缓存 |
-| `src/coding_agent/server/` | FastAPI 网页后端 |
+| `src/coding_agent/server/` | `app.py` 提供 HTTP、SSE 和 WebSocket 入口，`state.py` 在应用生命周期内管理会话、审批、连接与对话任务 |
 | `src/coding_agent_cli/` | 命令行入口 |
-| `web/` | 工作台页面、样式、交互与本地图标资源 |
+| `web/` | 原生浏览器工作台，`dashboard.js` 负责页面入口与事件接线，`icons.js` 加载本地图标 |
+| `web/transport/` | 浏览器传输模块，包含 JSON 请求与 SSE 事件解码 |
+| `web/conversation/` | 浏览器对话模块：`state.js` 管理轮次、审批与停止状态，`notices.js` 将服务端事件转成提示和续接信息 |
+| `web/tasks/` | 任务看板模块，负责展示、筛选、任务详情和操作 |
+| `web/workspace/` | 工作区刷新模块，合并刷新请求并更新变化的快照 |
 | `skills/` | 项目技能说明 |
 | `tests/`、`examples/` | 测试与演示脚本 |
+| `tests/web/transport/` | 浏览器传输模块的 Node.js 测试 |
+| `tests/web/conversation/` | 浏览器对话状态和事件提示的 Node.js 测试 |
+| `tests/web/workspace/` | 工作区刷新模块的 Node.js 测试 |
 | `config.example.yaml`、`.env.example` | 可提交的配置模板；复制为本地配置后使用 |
 | `.github/workflows/tests.yml` | GitHub Actions 自动测试 |
 | `docs/github-upload.md` | 首次上传 GitHub 的步骤与提交范围 |
 | `pyproject.toml`、`requirements.txt` | 项目元数据与依赖声明 |
+
+本地开发使用根 `AGENTS.md` 记录全仓约束，在 Python 包与 Web 模块目录内使用 `AGENTS.md` 记录各自的结构和约束。这些文件由 `.gitignore` 忽略，共享结构见本节。
 
 运行过程中，任务、记忆和团队消息等数据由相应模块保存到工作目录下的 `.tasks/`、`.memory/` 和 `.team/`；上下文压缩还可能生成 `.transcripts/` 和 `.task_outputs/`。
 
@@ -371,12 +396,14 @@ docker compose logs -f
 .\.venv\Scripts\python.exe -m pytest tests/ -v
 ```
 
-**macOS / Linux：**
+**Linux：**
 
 ```bash
 .venv/bin/python -m pip install -e ".[dev]"
 .venv/bin/python -m pytest tests/ -v
 ```
+
+全量测试的 CI 矩阵覆盖 Windows 和 Linux。包含真实 Shell 命令的用例需在这两个平台之一运行。
 
 如需覆盖率报告，在同一虚拟环境中安装 `pytest-cov`，再使用该解释器运行 `-m pytest --cov=src tests/`。
 

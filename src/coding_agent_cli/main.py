@@ -15,9 +15,10 @@ import httpx
 import openai
 
 from coding_agent.config import Config, load_config
-from coding_agent.loop import ANALYSIS_DIMENSION_IDS, LoopEvent, resolve_analysis_dimensions
+from coding_agent.execution import AgentRuntime, LoopEvent
+from coding_agent.execution.loop import ANALYSIS_DIMENSION_IDS, resolve_analysis_dimensions
 from coding_agent.providers.base import LLMProvider, ModelRequestError
-from coding_agent.runtime import AgentRuntime, RetryUnavailable, build_provider
+from coding_agent.execution.runtime import RetryUnavailable, build_provider
 from coding_agent.security.permission import create_terminal_pipeline
 from coding_agent.tools.patch import parse_patch
 
@@ -129,7 +130,7 @@ def _tool_summary(name: str, parameters: Any) -> list[str]:
     return []
 
 
-def _print_event(event: LoopEvent, *, color: bool = True) -> None:
+def _print_event(event: LoopEvent, *, color: bool = True, can_retry: bool = False) -> None:
     """渲染正文以外的运行事件。"""
     if event.type == "tool_start":
         label = f"> {_terminal_text(event.tool_name)}"
@@ -141,7 +142,14 @@ def _print_event(event: LoopEvent, *, color: bool = True) -> None:
                 click.echo("  " + detail)
         else:
             click.echo("\n" + heading + (" " + details[0] if details else ""))
-    elif event.type == "tool_done" and (event.data.get("is_error") or event.tool_output.startswith("Error:")):
+    elif event.type == "tool_output_delta":
+        handle = event.data["execution_id"]
+        channel = event.data["stream"]
+        click.echo(f"[bash {handle} {channel}] {_terminal_text(event.tool_output)}", err=True)
+    elif event.type == "tool_done" and (
+        event.data.get("is_error") is True
+        or ("is_error" not in event.data and event.tool_output.startswith("Error:"))
+    ):
         label = f"[工具失败] {_terminal_text(event.tool_name)}"
         details = _tool_summary(event.tool_name, event.data.get("input"))
         if details:
@@ -180,7 +188,18 @@ def _print_event(event: LoopEvent, *, color: bool = True) -> None:
     elif event.type == "analysis_progress":
         summary = "\n".join(_terminal_text(line) for line in event.text.splitlines())
         click.echo(f"\n[分析检查点] 剩余读取批次：{event.data['remaining_batches']}\n{summary}")
-    elif event.type == "warning":
+    elif event.type == "done" and event.data.get("delivery_status") == "partial":
+        reason = _terminal_text(event.data["stop_reason"])
+        budget = event.data["budget"]
+        counts = budget["tool_results"]
+        click.echo(f"\n[部分交付] {reason} · 轮次 {budget['iterations_used']}/{budget['iteration_limit']}，"
+                   f"工具批次 {budget['tool_batches']}，成功 {counts['succeeded']}，失败 {counts['failed']}，"
+                   f"终止未确认 {counts['termination_unconfirmed']}", err=True)
+        if event.data.get("recovery_blocked"):
+            click.echo(event.data["recovery_blocked"], err=True)
+        elif can_retry and event.data.get("recovery_id"):
+            click.echo("输入 /retry 继续处理待查事项。", err=True)
+    elif event.type in ("warning", "iteration_budget_warning"):
         click.echo("\n" + event.text, err=True)
     elif event.type == "error":
         hint = ("本次失败，会话已保留；输入 /retry 可续接本次请求，已完成工具不会重放。"
@@ -190,11 +209,11 @@ def _print_event(event: LoopEvent, *, color: bool = True) -> None:
 
 
 async def _render_turn(operation: AsyncGenerator[LoopEvent, None], *, show_text: bool = True,
-                       color: bool = True, fail_on_error: bool = False) -> str:
+                       color: bool = True, fail_on_error: bool = False) -> LoopEvent | None:
     """正文确认后再写入 stdout；工具、审批和进度提示仍即时可见。"""
     pending: list[str] = []
     committed_chars = 0
-    final = ""
+    final = None
 
     def flush_text() -> None:
         nonlocal committed_chars
@@ -221,10 +240,10 @@ async def _render_turn(operation: AsyncGenerator[LoopEvent, None], *, show_text:
                     if event.type in ("tool_start", "memory_saved", "done", "error"):
                         flush_text()
                     if event.type == "done":
-                        final = event.text
+                        final = event
                     if event.type == "error" and fail_on_error:
                         raise click.ClickException(event.text)
-                    _print_event(event, color=color)
+                    _print_event(event, color=color, can_retry=not fail_on_error)
         finally:
             # 流中断时保留已经收到、尚未被 reset 撤回的正文，原异常仍由入口处理。
             flush_text()
@@ -232,12 +251,13 @@ async def _render_turn(operation: AsyncGenerator[LoopEvent, None], *, show_text:
 
 
 async def _run_agent_loop(prompt: str, cfg: Config, *, stream: bool = True, color: bool = True,
-                          analysis: bool = False, analysis_dimensions: tuple[str, ...] | None = None) -> str:
+                          analysis: bool = False, analysis_dimensions: tuple[str, ...] | None = None,
+                          shell_output: bool = False) -> LoopEvent | None:
     """单次任务也经过完整运行流程，并在退出前释放队友和客户端。"""
     runtime, _ = _create_runtime(cfg)
     async with runtime:
         return await _render_turn(runtime.run_turn(prompt, stream=stream, analysis=analysis,
-                                                   analysis_dimensions=analysis_dimensions),
+                                                   analysis_dimensions=analysis_dimensions, shell_output=shell_output),
                                   show_text=stream, color=color, fail_on_error=True)
 
 
@@ -246,8 +266,9 @@ async def _run_agent_loop(prompt: str, cfg: Config, *, stream: bool = True, colo
 @click.option("--provider", "provider_", default=None, type=click.Choice(["anthropic", "openai_compat"]))
 @click.option("--max-tokens", default=None, type=int, help="单次响应的最大令牌数。")
 @click.option("--config", "config_path", default="config.yaml", help="YAML 配置文件路径。")
+@click.option("--shell-output", is_flag=True, help="在标准错误流显示 Shell 命令的实时输出预览。")
 @click.pass_context
-def cli(ctx, model, provider_, max_tokens, config_path):
+def cli(ctx, model, provider_, max_tokens, config_path, shell_output):
     """coding-agent —— 模块化 AI 编码智能体。"""
     cfg = load_config(config_path)
     if model:
@@ -258,16 +279,17 @@ def cli(ctx, model, provider_, max_tokens, config_path):
         cfg.max_tokens = max_tokens
     ctx.ensure_object(dict)
     ctx.obj["cfg"] = cfg
+    ctx.obj["shell_output"] = shell_output
 
 
 @cli.command()
 @click.pass_context
 def chat(ctx):
     """启动交互式对话。"""
-    asyncio.run(_chat_session(ctx.obj["cfg"]))
+    asyncio.run(_chat_session(ctx.obj["cfg"], shell_output=ctx.obj["shell_output"]))
 
 
-async def _chat_session(cfg: Config) -> None:
+async def _chat_session(cfg: Config, *, shell_output: bool = False) -> None:
     """整个会话共用一个循环；等待终端输入时允许后台队友继续工作。"""
     runtime, read_lock = _create_runtime(cfg)
     async with runtime:
@@ -286,7 +308,7 @@ async def _chat_session(cfg: Config) -> None:
             try:
                 words = query.strip().split(maxsplit=1)
                 if query.strip() == "/retry":
-                    operation = runtime.retry_turn()
+                    operation = runtime.retry_turn(shell_output=shell_output)
                 elif words[0] == "/analyze":
                     prompt = words[1] if len(words) == 2 else ""
                     dimensions = None
@@ -306,7 +328,7 @@ async def _chat_session(cfg: Config) -> None:
                         continue
                     operation = runtime.run_turn(prompt, analysis=True, analysis_dimensions=dimensions)
                 else:
-                    operation = runtime.run_turn(query)
+                    operation = runtime.run_turn(query, shell_output=shell_output)
                 await _render_turn(operation)
             except (RetryUnavailable, PermissionError) as exc:
                 click.echo(f"\n[无法续接] {exc}", err=True)
@@ -320,8 +342,9 @@ async def _chat_session(cfg: Config) -> None:
 @click.option("--analysis", is_flag=True, help="只做静态源码分析，不执行项目代码或修改文件。")
 @click.option("--analysis-dimension", "dimensions", type=click.Choice(ANALYSIS_DIMENSION_IDS), multiple=True,
               help="指定必查维度，可重复使用；省略时检查全部维度。")
+@click.option("--strict-exit", is_flag=True, help="部分交付时返回退出码 3。")
 @click.pass_context
-def run(ctx, prompt, analysis, dimensions):
+def run(ctx, prompt, analysis, dimensions, strict_exit):
     """执行单次提示词任务后退出。"""
     try:
         scope = resolve_analysis_dimensions(analysis, dimensions or None)
@@ -329,11 +352,13 @@ def run(ctx, prompt, analysis, dimensions):
         raise click.BadParameter(str(exc), param_hint="--analysis-dimension") from exc
     try:
         final = asyncio.run(_run_agent_loop(prompt, ctx.obj["cfg"], stream=True, analysis=analysis,
-                                           analysis_dimensions=scope))
+                                           analysis_dimensions=scope, shell_output=ctx.obj["shell_output"]))
     except REQUEST_ERRORS as exc:
         raise click.ClickException(f"模型请求失败：{exc}") from exc
-    if not final.endswith("\n"):
+    if final is None or not final.text.endswith("\n"):
         click.echo()
+    if strict_exit and final is not None and final.data.get("delivery_status") == "partial":
+        ctx.exit(3)
 
 
 if __name__ == "__main__":
